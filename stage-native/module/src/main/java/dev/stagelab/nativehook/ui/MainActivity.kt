@@ -1,6 +1,7 @@
 package dev.stagelab.nativehook.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -8,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.ImageView
@@ -54,6 +56,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.stagelab.nativehook.BuildConfig
 import dev.stagelab.nativehook.bridge.StageNativeRuntime
 import dev.stagelab.nativehook.compat.OplusCompatAdapter
 
@@ -71,6 +74,7 @@ private val MdSecondaryContainer = Color(0xFFE8DEF8)
 private val MdOnSecondaryContainer = Color(0xFF1D192B)
 private val MdTertiary = Color(0xFF7D5260)
 private val MdSurfaceContainer = Color(0xFFF3EDF7)
+private const val LSPOSED_REPOSITORY_URL = "https://github.com/Xposed-Modules-Repo/io.github.luckylca.stagelab"
 
 private val StageLabColorScheme = lightColorScheme(
     primary = MdPrimary,
@@ -265,6 +269,7 @@ class MainActivity : ComponentActivity() {
                         StageModeNotificationHelper.cancelExitNotification(this@MainActivity)
                         sendStageCmd("disable_module")
                     },
+                    onOpenModuleRepository = ::openModuleRepository,
                 )
             }
         }
@@ -288,6 +293,14 @@ class MainActivity : ComponentActivity() {
                 putExtra("cmd", cmd)
             },
         )
+    }
+
+    private fun openModuleRepository() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(LSPOSED_REPOSITORY_URL)))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "没有可打开仓库链接的应用", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun loadDiagnosticsReport(): Pair<String, List<OplusCompatAdapter.ProbeRecord>> {
@@ -342,6 +355,7 @@ private fun SettingsScreen(
     onToggleHideDock: (Boolean) -> Unit,
     onSyncLiveTasks: () -> Unit,
     onCleanReset: () -> Unit,
+    onOpenModuleRepository: () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -469,6 +483,33 @@ private fun SettingsScreen(
                         checked = safeMode,
                         onCheckedChange = onToggleSafeMode,
                     )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MdSurfaceContainer,
+                shadowElevation = 1.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "关于",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MdOnSurface,
+                    )
+                    Text(
+                        text = "StageLab Native ${BuildConfig.VERSION_NAME}",
+                        fontSize = 13.sp,
+                        color = MdOnSurfaceVariant,
+                    )
+                    OutlinedButton(onClick = onOpenModuleRepository) {
+                        Text("访问 LSPosed 模块仓库")
+                    }
                 }
             }
 

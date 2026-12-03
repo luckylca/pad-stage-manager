@@ -44,6 +44,7 @@ object SystemServerFlexibleHook {
     const val ACTION_STAGE_MODE_SYNC = "io.github.luckylca.stagelab.ACTION_STAGE_MODE_SYNC"
     const val ACTION_FORGET_APP_MEMORY = "io.github.luckylca.stagelab.ACTION_FORGET_APP_MEMORY"
     const val ACTION_PRUNE_APP_MEMORY = "io.github.luckylca.stagelab.ACTION_PRUNE_APP_MEMORY"
+    const val ACTION_GESTURE_WINDOW_CLOSED = "io.github.luckylca.stagelab.ACTION_GESTURE_WINDOW_CLOSED"
     private const val MEMORY_FILE_PATH = "/data/system/stagelab_window_memory.properties"
     private const val MINI_MEMORY_PREFIX = "mini:"
 
@@ -64,6 +65,8 @@ object SystemServerFlexibleHook {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stageReceiverRegistered = AtomicBoolean(false)
     private val stageFloatHandles = ConcurrentHashMap<String, MutableList<Any>>()
+    @Volatile
+    private var stageReceiverContext: Context? = null
     @Volatile
     private var currentActiveStageId: String = "stage-default"
     @Volatile
@@ -418,6 +421,7 @@ object SystemServerFlexibleHook {
                 filter,
                 Context.RECEIVER_EXPORTED,
             )
+            stageReceiverContext = ctx
             HookGuard.info("SystemServerFlexibleHook: registered per-stage FloatHandle switcher & diag responder")
         }.onFailure {
             stageReceiverRegistered.set(false)
@@ -876,6 +880,34 @@ object SystemServerFlexibleHook {
             "com.android.server.wm.OplusFlexibleTaskScaleManager",
         )
         if (scaleMgrCls != null) {
+            OplusCompatAdapter.hookMethodAny(
+                probeKey = "sys.scale.gestureClose",
+                cls = scaleMgrCls,
+                nameCandidates = listOf("exitFlexibleTaskWithMode"),
+                hook = object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        // ColorOS passes true for the swipe-to-close animation. Stage parking
+                        // calls the controller directly and also uses the exit-to-back strategy.
+                        if (!isEnabled() || param.hasThrowable() || param.args.singleOrNull() != true) return
+                        HookGuard.safeRun("FlexibleTaskScaleManager.gestureClose") {
+                            val task = XposedHelpers.getObjectField(param.thisObject, "mTask") ?: return@safeRun
+                            val taskId = XposedHelpers.getIntField(task, "mTaskId")
+                            val pkg = XposedHelpers.callMethod(task, "getBasePackageName") as? String ?: return@safeRun
+                            if (taskId <= 0 || pkg.isBlank() || isIgnoredSystemPkg(pkg)) return@safeRun
+
+                            forgetPackageMemory(pkg, taskId, reason = "gesture_close")
+                            stageReceiverContext?.sendBroadcastAsUser(
+                                Intent(ACTION_GESTURE_WINDOW_CLOSED).apply {
+                                    setPackage("com.android.systemui")
+                                    putExtra("taskId", taskId)
+                                    putExtra("pkg", pkg)
+                                },
+                                android.os.Process.myUserHandle(),
+                            )
+                        }
+                    }
+                },
+            )
             val returnFalseHook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if (isEnabled()) {

@@ -78,6 +78,7 @@ object StageMagicTransitionOverlay {
         context: Context,
         outgoingTasks: List<Pair<StageTask, WindowBounds>>,
         incomingTasks: List<Pair<StageTask, WindowBounds>>,
+        incomingThumbnailBounds: Map<Int, WindowBounds>,
         onParkOutgoing: () -> Unit,
         onShowIncoming: () -> Unit,
     ) {
@@ -111,7 +112,9 @@ object StageMagicTransitionOverlay {
             }
             mainHandler.post {
                 if (seq != animationSeq) return@post
-                runInPlaceInterruptibleTransition(context, outPrepared, inPrepared, seq, onParkOutgoing, onShowIncoming)
+                runInPlaceInterruptibleTransition(
+                    context, outPrepared, inPrepared, incomingThumbnailBounds, seq, onParkOutgoing, onShowIncoming,
+                )
             }
             return
         }
@@ -157,7 +160,9 @@ object StageMagicTransitionOverlay {
 
             mainHandler.post {
                 if (seq != animationSeq) return@post
-                runInPlaceInterruptibleTransition(context, outPrepared, inPrepared, seq, onParkOutgoing, onShowIncoming)
+                runInPlaceInterruptibleTransition(
+                    context, outPrepared, inPrepared, incomingThumbnailBounds, seq, onParkOutgoing, onShowIncoming,
+                )
             }
         }
     }
@@ -204,6 +209,7 @@ object StageMagicTransitionOverlay {
         context: Context,
         outgoing: List<PreparedCard>,
         incoming: List<PreparedCard>,
+        incomingThumbnailBounds: Map<Int, WindowBounds>,
         seq: Long,
         onParkOutgoing: () -> Unit,
         onShowIncoming: () -> Unit,
@@ -243,11 +249,10 @@ object StageMagicTransitionOverlay {
             val screenH = metrics.screenH
             val stripAnchorX = metrics.stripAnchorX
             val outgoingStripY = screenH * 0.34f
-            val incomingStripY = screenH * 0.50f
             val cornerPx = metrics.cornerRadiusPx
 
             val outgoingViews = mutableListOf<Triple<FrameLayout, PreparedCard, Int>>()
-            val incomingViews = mutableListOf<Triple<FrameLayout, PreparedCard, Int>>()
+            val incomingViews = mutableListOf<FrameLayout>()
             var addedNewViews = false
 
             // 1. Prepare outgoing cards (reuse in-place if already flying; sync bounds if user resized!)
@@ -270,7 +275,7 @@ object StageMagicTransitionOverlay {
             }
 
             // 2. Prepare incoming cards (reuse in-place if already flying, and bring to front!)
-            incoming.forEachIndexed { idx, item ->
+            for (item in incoming) {
                 val b = item.bounds
                 val existing = activeCards[item.task.taskId]
                 val card = if (existing != null) {
@@ -281,22 +286,29 @@ object StageMagicTransitionOverlay {
                 } else {
                     addedNewViews = true
                     createRoundedCardView(context, item, cornerPx, density).also { c ->
-                        val startScaleX = (dp(context, 148).toFloat() / b.width.coerceAtLeast(1)).coerceIn(0.14f, 0.45f)
-                        val startScaleY = (dp(context, 106).toFloat() / b.height.coerceAtLeast(1)).coerceIn(0.14f, 0.45f)
-                        val startScale = minOf(startScaleX, startScaleY)
                         c.pivotX = 0f
                         c.pivotY = b.height * 0.5f
-                        c.translationX = stripAnchorX - b.left + idx * dp(context, 14)
-                        c.translationY = incomingStripY - b.top + idx * dp(context, 10)
-                        c.scaleX = startScale
-                        c.scaleY = startScale
-                        c.rotationY = 26f
-                        c.alpha = 0.25f
+                        c.alpha = 0f
+                        val thumbnail = incomingThumbnailBounds[item.task.taskId]
+                        if (thumbnail != null && !thumbnail.isEmpty) {
+                            val startScale = minOf(
+                                thumbnail.width.toFloat() / b.width,
+                                thumbnail.height.toFloat() / b.height,
+                                1f,
+                            )
+                            c.translationX = (thumbnail.left - b.left).toFloat()
+                            c.translationY = thumbnail.top + thumbnail.height * 0.5f - b.top - c.pivotY
+                            c.scaleX = startScale
+                            c.scaleY = startScale
+                            c.rotationY = 26f
+                            c.alpha = 0.25f
+                            HookGuard.info("MAGIC_TRANSITION source task=${item.task.taskId} bounds=$thumbnail")
+                        }
                         root.addView(c)
                         activeCards[item.task.taskId] = c
                     }
                 }
-                incomingViews.add(Triple(card, item, idx))
+                incomingViews.add(card)
             }
 
             val startAnimators = {
@@ -338,7 +350,7 @@ object StageMagicTransitionOverlay {
                             .start()
                     }
 
-                    incomingViews.forEach { (card, _, _) ->
+                    incomingViews.forEach { card ->
                         card.animate()
                             .withLayer()
                             .translationX(0f)

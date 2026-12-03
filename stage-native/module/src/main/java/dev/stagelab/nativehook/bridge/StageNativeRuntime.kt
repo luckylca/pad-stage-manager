@@ -13,6 +13,7 @@ import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import android.view.SurfaceControl
 import de.robv.android.xposed.XposedHelpers
@@ -28,6 +29,7 @@ import dev.stagelab.nativehook.ui.StageModeNotificationHelper
 import dev.stagelab.nativehook.ui.dock.StageDockOverlayController
 import dev.stagelab.nativehook.ui.strip.RecentStripOverlayController
 import dev.stagelab.nativehook.xposed.HookGuard
+import dev.stagelab.nativehook.xposed.SystemServerFlexibleHook
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -420,35 +422,32 @@ object StageNativeRuntime {
         }
     }
 
-    fun isMagicAnimationBusy(): Boolean = System.currentTimeMillis() < magicAnimationBusyUntilMs
+    fun isMagicAnimationBusy(): Boolean = SystemClock.uptimeMillis() < magicAnimationBusyUntilMs
 
-    fun markMagicAnimationBusy(durationMs: Long = 460L) {
-        val until = System.currentTimeMillis() + durationMs
-        if (until > magicAnimationBusyUntilMs) {
-            magicAnimationBusyUntilMs = until
-        }
-        mainHandler.postDelayed({
-            val session = registry.snapshot()
-            val ctx = runCatching { AndroidAppHelper.currentApplication()?.applicationContext }.getOrNull()
-            if (ctx != null) {
-                stripOverlay.update(
-                    context = ctx,
-                    session = session,
-                    hidden = recentController.isHiddenByUserSetting,
-                    tempRevealed = recentController.isTemporarilyRevealed,
-                )
-                // In-place snapshot refresh (zero removeAllViews flash!)
-                val recentTasks = session.visibleRecentStages.flatMap { it.tasks }
-                stripOverlay.refreshSnapshotsForTasks(ctx, recentTasks)
-            }
-            dockOverlay.update(
-                context = ctx ?: return@postDelayed,
-                session = session,
-                enabled = stageManagerEnabled,
-                hidden = dockController.isDockHiddenBySetting,
-                tempRevealed = dockController.isDockTemporarilyRevealed,
-            )
-        }, durationMs + 40L)
+    private val refreshAfterMagicAnimation = Runnable {
+        if (!stageManagerEnabled || isDeviceLocked || !HookGuard.isActive()) return@Runnable
+        val ctx = runCatching { AndroidAppHelper.currentApplication()?.applicationContext }.getOrNull() ?: return@Runnable
+        val session = registry.snapshot()
+        stripOverlay.update(
+            context = ctx,
+            session = session,
+            hidden = recentController.isHiddenByUserSetting,
+            tempRevealed = recentController.isTemporarilyRevealed,
+        )
+        stripOverlay.refreshSnapshotsForTasks(ctx, session.visibleRecentStages.flatMap { it.tasks })
+        dockOverlay.update(
+            context = ctx,
+            session = session,
+            enabled = stageManagerEnabled,
+            hidden = dockController.isDockHiddenBySetting,
+            tempRevealed = dockController.isDockTemporarilyRevealed,
+        )
+    }
+
+    fun markMagicAnimationBusy() {
+        magicAnimationBusyUntilMs = SystemClock.uptimeMillis() + 500L
+        mainHandler.removeCallbacks(refreshAfterMagicAnimation)
+        mainHandler.postAtTime(refreshAfterMagicAnimation, magicAnimationBusyUntilMs)
     }
 
     fun markProgrammaticTransition(durationMs: Long = 1_200L) {
@@ -552,6 +551,13 @@ object StageNativeRuntime {
                 addAction(dev.stagelab.nativehook.xposed.SystemServerFlexibleHook.ACTION_TUCKED_TASKS_SYNC)
             }
             ctx.registerReceiver(commandReceiver, filter, Context.RECEIVER_EXPORTED)
+            ctx.registerReceiver(
+                gestureCloseReceiver,
+                IntentFilter(SystemServerFlexibleHook.ACTION_GESTURE_WINDOW_CLOSED),
+                "android.permission.MANAGE_ACTIVITY_TASKS",
+                null,
+                Context.RECEIVER_EXPORTED,
+            )
 
             // N7 System lifecycle awareness: hide strip on lockscreen, restore on unlock, adapt on rotation.
             val sysFilter = IntentFilter().apply {
@@ -605,6 +611,19 @@ object StageNativeRuntime {
                             HookGuard.info("LIFECYCLE config/rotation changed -> Stage, Recent Strip, Dock & AppSearch re-laid out")
                         }
                     }
+                }
+            }
+        }
+    }
+
+    private val gestureCloseReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!stageManagerEnabled || intent?.action != SystemServerFlexibleHook.ACTION_GESTURE_WINDOW_CLOSED) return
+            HookGuard.safeRun("GestureCloseReceiver.onReceive") {
+                val taskId = intent.getIntExtra("taskId", -1)
+                val pkg = intent.getStringExtra("pkg").orEmpty()
+                if (taskId > 0 && isManagedUserApp(pkg)) {
+                    onNativeWindowClose(taskId, reason = "gesture_close", pkgHint = pkg, notifySystemServer = false)
                 }
             }
         }
@@ -946,6 +965,7 @@ object StageNativeRuntime {
         taskId: Int,
         pkgHint: String? = null,
         reason: String,
+        notifySystemServer: Boolean = true,
     ) {
         val pkg = pkgHint?.takeIf { it.isNotBlank() }
             ?: registry.findStageForTask(taskId)?.findTask(taskId)?.packageName
@@ -964,11 +984,11 @@ object StageNativeRuntime {
             pkgGeometryMemory.remove(false to pkg)
             pendingLaunches.remove(pkg)
             pendingMiniLaunches.remove(pkg)
-            val ctx = runCatching { AndroidAppHelper.currentApplication()?.applicationContext }.getOrNull()
-            if (ctx != null) {
+            if (notifySystemServer) {
                 runCatching {
-                    ctx.sendBroadcast(
-                        Intent(dev.stagelab.nativehook.xposed.SystemServerFlexibleHook.ACTION_FORGET_APP_MEMORY).apply {
+                    val ctx = AndroidAppHelper.currentApplication()?.applicationContext
+                    ctx?.sendBroadcast(
+                        Intent(SystemServerFlexibleHook.ACTION_FORGET_APP_MEMORY).apply {
                             putExtra("pkg", pkg)
                             putExtra("taskId", taskId)
                             putExtra("reason", reason)
@@ -1006,9 +1026,18 @@ object StageNativeRuntime {
     }
 
     fun onNativeMenuClose(taskId: Int) {
-        forgetClosedTaskMemory(taskId, reason = "menu_close")
+        onNativeWindowClose(taskId, reason = "menu_close")
+    }
+
+    private fun onNativeWindowClose(
+        taskId: Int,
+        reason: String,
+        pkgHint: String? = null,
+        notifySystemServer: Boolean = true,
+    ) {
+        forgetClosedTaskMemory(taskId, pkgHint, reason, notifySystemServer)
         val session = transitionController.onNativeTaskVanished(taskId)
-        logSession("ON_NATIVE_MENU_CLOSE(t=$taskId)", session)
+        logSession("ON_NATIVE_WINDOW_CLOSE(t=$taskId,reason=$reason)", session)
         updateStripUi(session)
     }
 
@@ -1086,8 +1115,8 @@ object StageNativeRuntime {
         syncSystemServerStageMode(ctx, true)
         syncAppState(ctx, true)
         notifySystemServerActiveStage(ctx, session.activeStageId)
-        // Skip Strip/Dock view rebuilds & snapshot IPC while 580ms Magic Move is animating at 120fps
-        if (System.currentTimeMillis() < magicAnimationBusyUntilMs) return
+        // Defer background UI refreshes while the switch is animating.
+        if (isMagicAnimationBusy()) return
         stripOverlay.update(
             context = ctx,
             session = session,

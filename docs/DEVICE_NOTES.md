@@ -16,6 +16,10 @@
 | Root | KernelSU（`me.weishu.kernelsu`），`su` 仅对 `shell` 直接可用 |
 | Shizuku | 13.6.0，服务以 Shell UID 2000 运行 |
 
+## StageLab 测试机重启方式
+
+更新 StageLab APK 或调整 LSPosed 作用域后，这台 OPPO Pad mini 只从 KernelSU 管理器界面选择「软重启」，以保留当前 Root 和 LSPosed 环境。
+
 ## 权限实测
 
 ```

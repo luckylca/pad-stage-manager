@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +22,7 @@ import android.widget.LinearLayout
 import dev.stagelab.nativecore.Stage
 import dev.stagelab.nativecore.StageSession
 import dev.stagelab.nativecore.StageTask
+import dev.stagelab.nativecore.WindowBounds
 import dev.stagelab.nativehook.bridge.StageNativeRuntime
 import dev.stagelab.nativehook.ui.StageLayoutMetrics
 import dev.stagelab.nativehook.xposed.HookGuard
@@ -310,6 +312,24 @@ class RecentStripOverlayController(
                 if (index > 0) topMargin = gap
             }
             column.addView(card, params)
+        }
+    }
+
+    /** Captures the currently rendered task thumbnails on the main thread, before the strip reorders. */
+    fun getVisibleTaskThumbnailBounds(tasks: List<StageTask>): Map<Int, WindowBounds> {
+        val root = rootContainer ?: return emptyMap()
+        if (!root.isShown || stripColumn?.isShown != true) return emptyMap()
+
+        val rootLocation = IntArray(2)
+        root.getLocationOnScreen(rootLocation)
+        val rect = Rect()
+        return buildMap {
+            for (task in tasks) {
+                val thumbnail = thumbImageViews[task.taskId] ?: continue
+                if (!thumbnail.isAttachedToWindow || !thumbnail.getGlobalVisibleRect(rect)) continue
+                rect.offset(rootLocation[0], rootLocation[1])
+                put(task.taskId, WindowBounds(rect.left, rect.top, rect.right, rect.bottom))
+            }
         }
     }
 

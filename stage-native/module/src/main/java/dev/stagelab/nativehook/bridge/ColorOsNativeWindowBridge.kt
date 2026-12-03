@@ -265,18 +265,26 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
             // Phase 2 reveals incoming ONLY when the gliding card lands (zero early static pop-in!).
             val ctx = appContext()
             if (ctx != null && (visibleOutgoing.isNotEmpty() || visibleIncoming.isNotEmpty())) {
-                StageNativeRuntime.markMagicAnimationBusy(460L)
                 val outPairs = visibleOutgoing.map { t -> t to resolveLiveOrFallbackBounds(organizer, t) }
                 val inPairs = visibleIncoming.map { t ->
                     t to (orientationOverrides[t.taskId] ?: resolveLiveOrFallbackBounds(organizer, t))
                 }
-                StageMagicTransitionOverlay.playStageSwitch(
-                    context = ctx,
-                    outgoingTasks = outPairs,
-                    incomingTasks = inPairs,
-                    onParkOutgoing = executeParkOutgoing,
-                    onShowIncoming = executeShowIncoming,
-                )
+                val playSwitch = Runnable {
+                    StageNativeRuntime.markMagicAnimationBusy()
+                    StageMagicTransitionOverlay.playStageSwitch(
+                        context = ctx,
+                        outgoingTasks = outPairs,
+                        incomingTasks = inPairs,
+                        incomingThumbnailBounds = StageNativeRuntime.stripOverlay.getVisibleTaskThumbnailBounds(visibleIncoming),
+                        onParkOutgoing = executeParkOutgoing,
+                        onShowIncoming = executeShowIncoming,
+                    )
+                }
+                if (Looper.myLooper() == mainHandler.looper) {
+                    playSwitch.run()
+                } else {
+                    mainHandler.post(playSwitch)
+                }
             } else {
                 mainHandler.post {
                     executeParkOutgoing()

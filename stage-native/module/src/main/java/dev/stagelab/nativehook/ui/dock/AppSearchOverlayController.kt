@@ -92,13 +92,9 @@ class AppSearchOverlayController(
     private var anchorScreenX = -1f
     private var anchorScreenY = -1f
 
-    @Volatile
     private var allApps: List<LaunchableApp> = emptyList()
-    @Volatile
     private var cachedCells: List<CachedCell> = emptyList()
-    @Volatile
     private var lastAppsLoadedAtMs = 0L
-    @Volatile
     private var isLoadingApps = false
 
     // Continuous 120fps physics spring state (pos in [0..~1.03]: 0=tucked in Dock, 1=open center)
@@ -368,7 +364,7 @@ class AppSearchOverlayController(
     }
 
     /**
-     * Pre-warms the app icon cache and pooled View cells off the main thread so opening is <2ms.
+     * Loads app metadata off the main thread and updates the pooled views on the main thread.
      */
     fun prewarm(context: Context) {
         val now = System.currentTimeMillis()
@@ -376,21 +372,19 @@ class AppSearchOverlayController(
         isLoadingApps = true
         val appCtx = context.applicationContext
         bgExecutor.execute {
-            val loaded = runCatching { loadLaunchableApps(appCtx) }.getOrDefault(emptyList())
-            val samePackages = loaded.size == allApps.size &&
-                loaded.zip(allApps).all { (a, b) -> a.packageName == b.packageName }
-            if (loaded.isNotEmpty() && !samePackages) {
-                allApps = loaded
-                lastAppsLoadedAtMs = System.currentTimeMillis()
-                mainHandler.post {
-                    cachedCells = buildPooledCells(appCtx, loaded)
-                    populateGrid(searchInputView?.text?.toString().orEmpty())
-                    HookGuard.info("APP_SEARCH prewarmed ${cachedCells.size} cached cells")
+            val loaded = loadLaunchableApps(appCtx)
+            mainHandler.post {
+                isLoadingApps = false
+                if (loaded.isNotEmpty()) {
+                    lastAppsLoadedAtMs = System.currentTimeMillis()
+                    allApps = loaded
+                    if (isAttached) {
+                        cachedCells = buildPooledCells(appCtx, loaded)
+                        populateGrid(searchInputView?.text?.toString().orEmpty())
+                        HookGuard.info("APP_SEARCH prewarmed ${cachedCells.size} cached cells")
+                    }
                 }
-            } else if (loaded.isNotEmpty()) {
-                lastAppsLoadedAtMs = System.currentTimeMillis()
             }
-            isLoadingApps = false
         }
     }
 
@@ -837,19 +831,20 @@ class AppSearchOverlayController(
     }
 
     private fun loadLaunchableApps(context: Context): List<LaunchableApp> {
-        return runCatching {
-            val pm = context.packageManager
-            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = pm.queryIntentActivities(intent, 0)
-            val seen = HashSet<String>()
-            resolved.mapNotNull { ri ->
-                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
-                if (!seen.add(pkg) || pkg == "dev.stagelab.nativehook") return@mapNotNull null
-                val label = ri.loadLabel(pm).toString().ifBlank { pkg }
-                val icon = ri.loadIcon(pm)
-                LaunchableApp(pkg, label, icon)
-            }.sortedBy { it.label.lowercase() }
-        }.getOrDefault(emptyList())
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrElse {
+            HookGuard.warn("APP_SEARCH launcher activity query failed", it)
+            return emptyList()
+        }
+        val seen = HashSet<String>()
+        return resolved.mapNotNull { ri ->
+            val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+            if (!seen.add(pkg) || pkg == "io.github.luckylca.stagelab") return@mapNotNull null
+            val label = runCatching { ri.loadLabel(pm).toString().ifBlank { pkg } }.getOrDefault(pkg)
+            val icon = runCatching { ri.loadIcon(pm) }.getOrNull() ?: pm.defaultActivityIcon
+            LaunchableApp(pkg, label, icon)
+        }.sortedBy { it.label.lowercase() }
     }
 
     private fun dp(context: Context, value: Int): Int =

@@ -747,6 +747,12 @@ object SystemServerFlexibleHook {
                     if (taskId > 0) {
                         val taskObj = findTaskById(param.thisObject, taskId)
                         if (taskObj != null) {
+                            if (isClosingFlexibleTask(param.thisObject, taskObj)) {
+                                // Recheck here since the forced resize may have been queued before the swipe.
+                                param.result = false
+                                HookGuard.info("SYS.ADJUST_SKIP_CLOSING task=$taskId")
+                                return
+                            }
                             clearStaleFlexibleTaskChangingIfIdle(param.thisObject, taskObj, "force_adjust")
                         }
                     }
@@ -761,7 +767,7 @@ object SystemServerFlexibleHook {
                         HookGuard.safeRun("FlexibleTaskController.adjustFlexibleTask.persist") {
                             val taskObj = param.args.firstOrNull { it != null && it.javaClass.name.endsWith(".Task") }
                             if (taskObj != null) {
-                                recordTaskGeometry(taskObj)
+                                recordTaskGeometry(param.thisObject, taskObj)
                             }
                         }
                     }
@@ -985,11 +991,12 @@ object SystemServerFlexibleHook {
                 if (!isEnabled()) return
                 HookGuard.safeRun("FlexibleTaskController.persistGeometry") {
                     val taskObj = param.args.firstOrNull { it != null && it.javaClass.name.endsWith(".Task") } ?: return@safeRun
+                    if (isClosingFlexibleTask(param.thisObject, taskObj)) return@safeRun
                     val isResizeMethod = param.method.name != "finishMovingFlexibleTask"
                     if (isResizeMethod && maybeAutoSnapNearMaxToMainStage(taskObj)) {
                         return@safeRun
                     }
-                    recordTaskGeometry(taskObj)
+                    recordTaskGeometry(param.thisObject, taskObj)
                 }
             }
         }
@@ -1051,12 +1058,13 @@ object SystemServerFlexibleHook {
                 putFloat("androidx.activity.LaunchScale", 1.0f)
             }
             allowWideStageRect.set(true)
-            runCatching {
+            val applied = runCatching {
                 val fwmCls = Class.forName("com.oplus.flexiblewindow.FlexibleWindowManager")
                 val fwm = XposedHelpers.callStaticMethod(fwmCls, "getInstance")
-                XposedHelpers.callMethod(fwm, "adjustFlexibleTask", bundle)
-            }
-            HookGuard.info("SYS.SNAP_TO_MAIN_STAGE($reason) task=$taskId rect=$mainStage")
+                XposedHelpers.callMethod(fwm, "adjustFlexibleTask", bundle) == true
+            }.getOrDefault(false)
+            allowWideStageRect.remove()
+            if (applied) HookGuard.info("SYS.SNAP_TO_MAIN_STAGE($reason) task=$taskId rect=$mainStage")
         }
     }
 
@@ -1102,7 +1110,15 @@ object SystemServerFlexibleHook {
         return false
     }
 
-    private fun recordTaskGeometry(taskObj: Any) {
+    private fun isClosingFlexibleTask(controller: Any, taskObj: Any): Boolean {
+        val info = runCatching {
+            XposedHelpers.callMethod(controller, "getFlexibleInfoManager", taskObj)
+        }.getOrNull() ?: return false
+        return callBool(info, "isInBottomSwipeAnimation") || callBool(info, "isExiting", false)
+    }
+
+    private fun recordTaskGeometry(controller: Any, taskObj: Any) {
+        if (isClosingFlexibleTask(controller, taskObj)) return
         val pkg = runCatching {
             XposedHelpers.callMethod(taskObj, "getBasePackageName") as? String
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
@@ -1363,6 +1379,7 @@ object SystemServerFlexibleHook {
                 val tc = runCatching { XposedHelpers.getObjectField(taskObj, "mTransitionController") }.getOrNull()
                 val animator = runCatching { XposedHelpers.getObjectField(controller, "mAnimator") }.getOrNull()
                 if (
+                    isClosingFlexibleTask(controller, taskObj) ||
                     callBool(tc, "inTransition", taskObj) ||
                     callBool(animator, "isAnimRunning") ||
                     callBool(extImpl, "isFlexibleTaskIsScaleHanding") ||

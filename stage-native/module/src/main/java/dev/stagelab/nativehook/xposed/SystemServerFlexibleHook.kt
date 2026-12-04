@@ -5,11 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.WindowInsets
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
@@ -625,6 +627,10 @@ object SystemServerFlexibleHook {
             FLEXIBLE_TASK_CONTROLLER,
             "com.android.server.wm.OplusFlexibleTaskController",
         ) ?: return
+        val isFoldDevice = runCatching {
+            val utils = XposedHelpers.findClass(FLEXIBLE_WINDOW_UTILS, classLoader)
+            XposedHelpers.callStaticMethod(utils, "isFoldDevice") == true
+        }.getOrDefault(false)
 
         // 0. Never auto-evict or force-minimize existing Flexible/Mini tasks when opening more windows
         OplusCompatAdapter.hookMethodAny(
@@ -656,7 +662,8 @@ object SystemServerFlexibleHook {
                         if (isIgnoredSystemPkg(pkg)) return@safeRun
                         recentlyClosedPkgUntilMs.remove(pkg)
 
-                        val (screenW, screenH) = extractDisplaySizeFromArgs(param.args)
+                        val display = resolveTaskDisplaySnapshot(param.args)
+                        val (screenW, screenH) = display
                         val orientPrefix = orientKeyPrefix(screenW, screenH)
                         val isMiniOrSidebar = isSidebarOrMiniLaunch(param.args, info)
 
@@ -698,8 +705,13 @@ object SystemServerFlexibleHook {
                             targetScale = memorized.scale
                             HookGuard.info("SYS.LAUNCH_MEMORY pkg=$pkg rect=$targetRect scale=$targetScale")
                         } else {
-                            targetRect = computeWidePrimaryStageRect(screenW, screenH)
+                            val metrics = StageLayoutMetrics.compute(display)
+                            targetRect = metrics.mainStageRect
                             targetScale = 1.0f
+                            if (isFoldDevice || metrics.deviceTier == StageLayoutMetrics.DeviceTier.COMPACT_FOLDABLE) {
+                                // ColorOS's fixed-ratio path derives a new size from its default frame.
+                                OplusCompatAdapter.setBooleanFieldAny(info, true, "mSupportFreeRatio")
+                            }
                             HookGuard.info("SYS.LAUNCH_WIDE_STAGE pkg=$pkg rect=$targetRect scale=$targetScale (${screenW}x${screenH})")
                         }
 
@@ -952,8 +964,8 @@ object SystemServerFlexibleHook {
                         if (taskObj != null) {
                             snapTaskObjToMainStage(taskObj, "fullScreenByScale")
                         } else if (taskId > 0) {
-                            val (sw, sh) = extractDisplaySizeFromArgs(arrayOf(mgr))
-                            snapTaskIdToMainStage(taskId, sw, sh, "fullScreenByScale")
+                                val display = resolveTaskDisplaySnapshot(arrayOf(mgr))
+                                snapTaskIdToMainStage(taskId, StageLayoutMetrics.compute(display).mainStageRect, "fullScreenByScale")
                         }
                     }
                 }
@@ -999,10 +1011,10 @@ object SystemServerFlexibleHook {
     private fun snapTaskObjToSplitLeft(taskObj: Any) {
         val taskId = runCatching { XposedHelpers.getIntField(taskObj, "mTaskId") }.getOrDefault(-1)
         if (taskId <= 0) return
-        val (screenW, screenH) = extractDisplaySizeFromArgs(arrayOf(taskObj))
-        val metrics = StageLayoutMetrics.compute(screenW = screenW, screenH = screenH)
+        val display = resolveTaskDisplaySnapshot(arrayOf(taskObj))
+        val metrics = StageLayoutMetrics.compute(display)
         val stage = metrics.mainStageRect
-        val halfW = ((stage.width() - metrics.multiColGap2Px) / 2).coerceAtLeast(360)
+        val halfW = ((stage.width() - metrics.multiColGap2Px) / 2).coerceIn(1, stage.width())
         val leftRect = Rect(stage.left, stage.top, stage.left + halfW, stage.bottom)
 
         // Dispatch outside WindowManagerGlobalLock so clicking Split Screen never stutters!
@@ -1026,12 +1038,11 @@ object SystemServerFlexibleHook {
     private fun snapTaskObjToMainStage(taskObj: Any, reason: String) {
         val taskId = runCatching { XposedHelpers.getIntField(taskObj, "mTaskId") }.getOrDefault(-1)
         if (taskId <= 0) return
-        val (screenW, screenH) = extractDisplaySizeFromArgs(arrayOf(taskObj))
-        snapTaskIdToMainStage(taskId, screenW, screenH, reason)
+        val display = resolveTaskDisplaySnapshot(arrayOf(taskObj))
+        snapTaskIdToMainStage(taskId, StageLayoutMetrics.compute(display).mainStageRect, reason)
     }
 
-    private fun snapTaskIdToMainStage(taskId: Int, screenW: Int, screenH: Int, reason: String) {
-        val mainStage = computeWidePrimaryStageRect(screenW, screenH)
+    private fun snapTaskIdToMainStage(taskId: Int, mainStage: Rect, reason: String) {
         mainHandler.post {
             val bundle = Bundle().apply {
                 putBoolean(KEY_FORCE_ADJUST, true)
@@ -1071,8 +1082,8 @@ object SystemServerFlexibleHook {
         }.getOrDefault(1.0f to 1)
         if (zoomState == 2 || scale < 0.45f) return false
 
-        val (screenW, screenH) = extractDisplaySizeFromArgs(arrayOf(taskObj))
-        val mainStage = computeWidePrimaryStageRect(screenW, screenH)
+        val display = resolveTaskDisplaySnapshot(arrayOf(taskObj))
+        val mainStage = StageLayoutMetrics.compute(display).mainStageRect
         val visW = (bounds.width() * scale).toInt()
         val visH = (bounds.height() * scale).toInt()
 
@@ -1085,7 +1096,7 @@ object SystemServerFlexibleHook {
 
         if (nearMax && !alreadySnapped) {
             lastAutoSnapMs[taskId] = now
-            snapTaskIdToMainStage(taskId, screenW, screenH, "autoSnapMax")
+            snapTaskIdToMainStage(taskId, mainStage, "autoSnapMax")
             return true
         }
         return false
@@ -1124,7 +1135,7 @@ object SystemServerFlexibleHook {
             s to st
         }.getOrDefault(1.0f to 1)
 
-        val (screenW, screenH) = extractDisplaySizeFromArgs(arrayOf(taskObj))
+        val (screenW, screenH) = resolveTaskDisplaySnapshot(arrayOf(taskObj))
         val orientPrefix = orientKeyPrefix(screenW, screenH)
 
         // Persist mini/sidebar floating windows per-orientation & per-Stage ("mini:land:<stageId>:<pkg>")
@@ -1231,10 +1242,6 @@ object SystemServerFlexibleHook {
         return rect.left >= -160 && rect.top >= 0 && visRight <= screenW + 160 && visBottom <= screenH + 160
     }
 
-    private fun computeWidePrimaryStageRect(screenW: Int, screenH: Int): Rect {
-        return StageLayoutMetrics.compute(screenW = screenW, screenH = screenH).mainStageRect
-    }
-
     private fun extractPackageFromArgs(args: Array<Any?>?): String? {
         if (args == null) return null
         for (arg in args) {
@@ -1262,39 +1269,41 @@ object SystemServerFlexibleHook {
     private fun orientKeyPrefix(screenW: Int, screenH: Int): String =
         if (screenW >= screenH) "land:" else "port:"
 
-    private fun extractDisplaySizeFromArgs(args: Array<Any?>?): Pair<Int, Int> {
-        if (args != null) {
-            for (arg in args) {
-                if (arg == null) continue
-                if (arg.javaClass.name.endsWith("DisplayContent")) {
-                    val rect = runCatching {
-                        XposedHelpers.callMethod(arg, "getBounds") as? Rect
-                    }.getOrNull()
-                    if (rect != null && rect.width() > 0 && rect.height() > 0) {
-                        return rect.width() to rect.height()
-                    }
-                }
-                if (arg.javaClass.name.endsWith(".Task") || arg.javaClass.name.endsWith("WindowContainer")) {
-                    val dc = runCatching { XposedHelpers.callMethod(arg, "getDisplayContent") }.getOrNull()
-                    val rect = dc?.let {
-                        runCatching { XposedHelpers.callMethod(it, "getBounds") as? Rect }.getOrNull()
-                    }
-                    if (rect != null && rect.width() > 0 && rect.height() > 0) {
-                        return rect.width() to rect.height()
-                    }
-                }
-            }
+    private fun resolveTaskDisplaySnapshot(args: Array<Any?>): StageLayoutMetrics.DisplaySnapshot {
+        for (arg in args.filterNotNull()) {
+            val displayContent = when (arg.javaClass.simpleName) {
+                "DisplayContent" -> arg
+                "Task", "WindowContainer", "ActivityRecord" ->
+                    runCatching { XposedHelpers.callMethod(arg, "getDisplayContent") }.getOrNull()
+                else -> null
+            } ?: continue
+            val rect = runCatching {
+                XposedHelpers.callMethod(displayContent, "getBounds") as? Rect
+            }.getOrNull()?.takeUnless { it.isEmpty } ?: continue
+            val density = runCatching {
+                val info = XposedHelpers.callMethod(displayContent, "getDisplayInfo")
+                XposedHelpers.getIntField(info, "logicalDensityDpi") / 160f
+            }.getOrNull()?.takeIf { it > 0f }
+                ?: stageReceiverContext?.resources?.displayMetrics?.density
+                ?: StageLayoutMetrics.inferDensity(rect.width(), rect.height())
+            val insets = runCatching {
+                val controller = XposedHelpers.callMethod(displayContent, "getInsetsStateController")
+                val state = XposedHelpers.callMethod(controller, "getRawInsetsState")
+                val types = WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout()
+                XposedHelpers.callMethod(state, "calculateInsets", rect, types, true) as Insets
+            }.getOrDefault(Insets.NONE)
+            return StageLayoutMetrics.DisplaySnapshot(
+                rect.width(), rect.height(), density,
+                insets.left, insets.top, insets.right, insets.bottom,
+            )
         }
-        val dm = runCatching {
-            val atCls = Class.forName("android.app.ActivityThread")
-            val at = XposedHelpers.callStaticMethod(atCls, "currentActivityThread")
-            val ctx = XposedHelpers.callMethod(at, "getSystemContext") as? Context
-            ctx?.resources?.displayMetrics
+        val context = stageReceiverContext ?: runCatching {
+            val activityThread = XposedHelpers.callStaticMethod(Class.forName("android.app.ActivityThread"), "currentActivityThread")
+            XposedHelpers.callMethod(activityThread, "getSystemContext") as? Context
         }.getOrNull()
-        if (dm != null && dm.widthPixels > 0 && dm.heightPixels > 0) {
-            return dm.widthPixels to dm.heightPixels
-        }
-        return 2520 to 1680
+        return context?.let(StageLayoutMetrics::resolveDisplaySnapshot)
+            ?: StageLayoutMetrics.DisplaySnapshot(2520, 1680, 2.625f)
     }
 
     private fun findTaskById(controller: Any, taskId: Int): Any? {

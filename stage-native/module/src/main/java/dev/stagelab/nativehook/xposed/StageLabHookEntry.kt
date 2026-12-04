@@ -1,41 +1,51 @@
 package dev.stagelab.nativehook.xposed
 
 import android.app.ActivityManager
+import android.app.Application
+import android.content.Context
 import android.content.res.Configuration
 import android.view.SurfaceControl
 import de.robv.android.xposed.IXposedHookLoadPackage
+import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import dev.stagelab.nativehook.bridge.StageNativeRuntime
+import dev.stagelab.nativehook.compat.HyperOsCompat
+import dev.stagelab.nativehook.compat.OplusCompatAdapter
 
-/**
- * StageLab Native LSPosed Entry Point for ColorOS 17 (OPD2515 / Android 17 API 37).
- *
- * Scope:
- * - `com.android.systemui`: ShellTaskOrganizer, FullscreenTaskListener, FlexibleMenuManager, Recent Strip.
- * - `com.android.launcher`: Native ColorOS Taskbar/Dock click (S1) and drag-merge hint (S3).
- * Zero `system_server` injection.
- */
+/** Installs the window-management and launcher hooks supported by each host process. */
 class StageLabHookEntry : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         when (lpparam.packageName) {
             SELF_PKG -> markSelfActive(lpparam.classLoader)
             ANDROID_PKG -> {
-                HookGuard.info("Loaded in $ANDROID_PKG — installing minimal FlexibleTaskController adjust pass-through")
-                SystemServerFlexibleHook.install(lpparam.classLoader)
+                if (HyperOsCompat.isAvailable) {
+                    HyperOsLauncherStartHook.install(lpparam.classLoader)
+                } else {
+                    HookGuard.info("Loaded in $ANDROID_PKG — installing FlexibleTaskController hooks")
+                    SystemServerFlexibleHook.install(lpparam.classLoader)
+                }
             }
             SYSTEMUI_PKG -> {
                 HookGuard.info("Loaded in $SYSTEMUI_PKG (process=${lpparam.processName}) — installing N6/N7 SystemUI hooks")
-                installShellTaskOrganizerHooks(lpparam.classLoader)
-                installFullscreenTaskListenerObserver(lpparam.classLoader)
-                FlexibleMenuHook.install(lpparam.classLoader)
+                if (HyperOsCompat.isAvailable) {
+                    installHyperOsSystemUiHooks(lpparam.classLoader)
+                } else {
+                    installShellTaskOrganizerHooks(lpparam.classLoader)
+                    installFullscreenTaskListenerObserver(lpparam.classLoader)
+                    FlexibleMenuHook.install(lpparam.classLoader)
+                }
             }
             LAUNCHER_PKG -> {
                 HookGuard.info("Loaded in $LAUNCHER_PKG (process=${lpparam.processName}) — installing N6 Dock & Blur Backdrop hooks")
                 LauncherDockHook.install(lpparam.classLoader)
                 LauncherBackdropHook.install(lpparam.classLoader)
+            }
+            HyperOsCompat.LAUNCHER_PACKAGE -> {
+                LauncherDockHook.installHyperOs(lpparam.classLoader)
+                LauncherBackdropHook.install(lpparam.classLoader, hyperOs = true)
             }
         }
     }
@@ -57,13 +67,31 @@ class StageLabHookEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun installShellTaskOrganizerHooks(classLoader: ClassLoader) {
+    private fun installHyperOsSystemUiHooks(classLoader: ClassLoader) {
+        // HyperOS 4 declares WMShell as a required shared library of SystemUI.
+        if (installShellTaskOrganizerHooks(classLoader)) return
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                Application::class.java,
+                "attach",
+                Context::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val app = param.thisObject as? Application ?: return
+                        if (app.packageName == SYSTEMUI_PKG) installShellTaskOrganizerHooks(app.classLoader)
+                    }
+                },
+            )
+        }.onFailure { HookGuard.warn("HyperOS SystemUI class loader fallback unavailable", it) }
+    }
+
+    private fun installShellTaskOrganizerHooks(classLoader: ClassLoader): Boolean {
         val clsName = "com.android.wm.shell.ShellTaskOrganizer"
-        val organizerClass = dev.stagelab.nativehook.compat.OplusCompatAdapter.findClassAny(
+        val organizerClass = OplusCompatAdapter.findClassAny(
             "ui.class.ShellTaskOrganizer",
             classLoader,
             clsName,
-        ) ?: return
+        ) ?: return false
 
         val taskAppearedHook = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
@@ -81,16 +109,34 @@ class StageLabHookEntry : IXposedHookLoadPackage {
                     if (leash != null) {
                         StageNativeRuntime.registerTaskLeash(taskInfo.taskId, leash)
                     }
-                    StageNativeRuntime.onNativeTaskAppeared(taskInfo)
+                    if (HyperOsCompat.isAvailable) {
+                        StageNativeRuntime.dispatchHyperOsTask(taskInfo)
+                    } else {
+                        StageNativeRuntime.onNativeTaskAppeared(taskInfo)
+                    }
                 }
             }
         }
-        dev.stagelab.nativehook.compat.OplusCompatAdapter.hookMethodAny(
-            probeKey = "ui.organizer.onTaskAppeared",
-            cls = organizerClass,
-            nameCandidates = listOf("onTaskAppeared"),
-            hook = taskAppearedHook,
-        )
+        if (HyperOsCompat.isAvailable) {
+            val hooked = runCatching {
+                val appearedInfo = XposedHelpers.findClass("android.window.TaskAppearedInfo", classLoader)
+                val method = XposedHelpers.findMethodExact(organizerClass, "onTaskAppeared", appearedInfo)
+                XposedBridge.hookMethod(method, taskAppearedHook)
+                OplusCompatAdapter.record(
+                    "ui.organizer.onTaskAppeared",
+                    OplusCompatAdapter.Status.HIT,
+                    "ShellTaskOrganizer#onTaskAppeared(TaskAppearedInfo)",
+                )
+            }.onFailure { HookGuard.warn("HyperOS ShellTaskOrganizer.onTaskAppeared unavailable", it) }
+            if (hooked.isFailure) return false
+        } else {
+            OplusCompatAdapter.hookMethodAny(
+                probeKey = "ui.organizer.onTaskAppeared",
+                cls = organizerClass,
+                nameCandidates = listOf("onTaskAppeared"),
+                hook = taskAppearedHook,
+            )
+        }
 
         dev.stagelab.nativehook.compat.OplusCompatAdapter.hookMethodAny(
             probeKey = "ui.organizer.onTaskInfoChanged",
@@ -101,7 +147,11 @@ class StageLabHookEntry : IXposedHookLoadPackage {
                     HookGuard.safeRun("ShellTaskOrganizer.onTaskInfoChanged") {
                         StageNativeRuntime.attachOrganizerIfNeeded(param.thisObject)
                         val taskInfo = param.args.firstOrNull() as? ActivityManager.RunningTaskInfo ?: return@safeRun
-                        StageNativeRuntime.onNativeTaskInfoChanged(taskInfo)
+                        if (HyperOsCompat.isAvailable) {
+                            StageNativeRuntime.dispatchHyperOsTask(taskInfo)
+                        } else {
+                            StageNativeRuntime.onNativeTaskInfoChanged(taskInfo)
+                        }
                     }
                 }
             },
@@ -116,11 +166,16 @@ class StageLabHookEntry : IXposedHookLoadPackage {
                     HookGuard.safeRun("ShellTaskOrganizer.onTaskVanished") {
                         StageNativeRuntime.attachOrganizerIfNeeded(param.thisObject)
                         val taskInfo = param.args.firstOrNull() as? ActivityManager.RunningTaskInfo ?: return@safeRun
-                        StageNativeRuntime.onNativeTaskVanished(taskInfo)
+                        if (HyperOsCompat.isAvailable) {
+                            StageNativeRuntime.dispatchHyperOsTask(taskInfo, vanished = true)
+                        } else {
+                            StageNativeRuntime.onNativeTaskVanished(taskInfo)
+                        }
                     }
                 }
             },
         )
+        return true
     }
 
     private fun installFullscreenTaskListenerObserver(classLoader: ClassLoader) {

@@ -10,11 +10,13 @@ import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Display
 import android.view.SurfaceControl
 import de.robv.android.xposed.XposedHelpers
 import dev.stagelab.nativecore.NativeWindowBridge
 import dev.stagelab.nativecore.StageTask
 import dev.stagelab.nativecore.WindowBounds
+import dev.stagelab.nativehook.compat.HyperOsCompat
 import dev.stagelab.nativehook.compat.OplusCompatAdapter
 import dev.stagelab.nativehook.ui.StageLayoutMetrics
 import dev.stagelab.nativehook.ui.strip.StageMagicTransitionOverlay
@@ -86,14 +88,14 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
             ?: computePrimaryStageBounds(stripVisible = !StageNativeRuntime.recentController.isHiddenByUserSetting)
         val targetScale = memorized?.scale ?: 1.0f
 
-        applyColorOsLaunchBounds(options, targetBounds, targetScale)
+        applyLaunchBounds(options, targetBounds, targetScale)
 
         StageNativeRuntime.markProgrammaticTransition(1_400L)
         mainHandler.post {
             runCatching {
                 ctx.startActivity(intent, options.toBundle())
                 HookGuard.info(
-                    "BRIDGE.LAUNCH pkg=$packageName mode=${StageTask.WINDOWING_MODE_COLOROS_FLEXIBLE} " +
+                    "BRIDGE.LAUNCH pkg=$packageName mode=$launchMode " +
                         "bounds=$targetBounds scale=$targetScale"
                 )
             }.onFailure {
@@ -231,23 +233,35 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
 
                 for (task in showNow) {
                     val token = resolveTaskToken(organizer, task.taskId)
-                    if (token != null && wctShow != null && isTaskCurrentlyFlexibleBounds(organizer, task.taskId)) {
-                        runCatching { XposedHelpers.callMethod(wctShow, "setHidden", token, false) }
-                        XposedHelpers.callMethod(wctShow, "reorder", token, true)
-                        wctOps++
+                    if (token != null && wctShow != null) {
+                        if (HyperOsCompat.isAvailable) {
+                            setHyperOsRestoreFrame(wctShow, token, task, effectiveOverrides[task.taskId])
+                            wctOps++
+                        } else if (isTaskCurrentlyFlexibleBounds(organizer, task.taskId)) {
+                            runCatching { XposedHelpers.callMethod(wctShow, "setHidden", token, false) }
+                            XposedHelpers.callMethod(wctShow, "reorder", token, true)
+                            wctOps++
+                        } else {
+                            fallbackShow.add(task)
+                        }
                     } else {
                         fallbackShow.add(task)
                     }
                 }
                 if (wctShow != null && wctOps > 0) {
-                    runCatching { applyTransaction(organizer, wctShow) }
+                    runCatching { applyTransaction(organizer, wctShow) }.onFailure {
+                        HookGuard.warn("BRIDGE.SWITCH_SHOW transaction failed", it)
+                        if (HyperOsCompat.isAvailable) fallbackShow.addAll(showNow - fallbackShow.toSet())
+                    }
                 }
                 for (t in fallbackShow) {
                     restoreSingleFlexibleTask(organizer, t, boundsOverride = effectiveOverrides[t.taskId])
                 }
                 if (effectiveOverrides.isNotEmpty()) {
-                    for ((tid, targetB) in effectiveOverrides) {
-                        adjustFlexibleTaskFrame(tid, targetB, 1.0f)
+                    if (!HyperOsCompat.isAvailable) {
+                        for ((tid, targetB) in effectiveOverrides) {
+                            adjustFlexibleTaskFrame(tid, targetB, 1.0f)
+                        }
                     }
                     if (orientationOverrides.isNotEmpty()) {
                         StageNativeRuntime.markIncomingStageOriented(showNow)
@@ -397,7 +411,7 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
             taskId = taskId,
             packageName = packageName,
             bounds = if (maximizeToPrimaryStage) primaryBounds else WindowBounds.EMPTY,
-            windowingMode = StageTask.WINDOWING_MODE_COLOROS_FLEXIBLE,
+            windowingMode = resolveLaunchWindowingMode(),
         )
         mainHandler.post {
             restoreSingleFlexibleTask(organizer, dummyTask)
@@ -441,7 +455,7 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
             OplusCompatAdapter.record(
                 "ui.windowMode",
                 OplusCompatAdapter.Status.FALLBACK,
-                "AOSP Freeform (5)",
+                if (HyperOsCompat.isAvailable) "HyperOS Freeform (5)" else "AOSP Freeform (5)",
             )
             WINDOWING_MODE_FREEFORM
         }
@@ -491,6 +505,7 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
             XposedHelpers.callMethod(organizer, "getRunningTaskInfo", taskId) as? ActivityManager.RunningTaskInfo
         }.getOrNull() ?: return false
         if (StageNativeRuntime.isTuckedFloatHandleTaskInfo(info)) return true
+        if (HyperOsCompat.isAvailable) return false
         val raw = StageNativeRuntime.extractBounds(info)
         if (raw.isEmpty) return false
         val ctx = appContext()
@@ -554,10 +569,14 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
      * Injects ColorOS 14–17 Flexible Window launch bounds & scale directly into `ActivityOptions`
      * via `FlexibleWindowManager.setExtraBundle`, cleanly degrading to standard `setLaunchBounds` on non-ColorOS builds.
      */
-    private fun applyColorOsLaunchBounds(options: ActivityOptions, bounds: WindowBounds, scale: Float) {
+    private fun applyLaunchBounds(options: ActivityOptions, bounds: WindowBounds, scale: Float) {
         if (bounds.isEmpty) return
         val rect = Rect(bounds.left, bounds.top, bounds.right, bounds.bottom)
         runCatching { options.setLaunchBounds(rect) }
+        if (HyperOsCompat.isAvailable) {
+            HyperOsCompat.setLaunchScale(options, scale)
+            return
+        }
         if (!OplusCompatAdapter.hasColorOsFlexibleWindow()) return
         runCatching {
             val fwmCls = Class.forName("com.oplus.flexiblewindow.FlexibleWindowManager")
@@ -617,7 +636,11 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
             val wct = newWindowContainerTransaction() ?: return false
             return runCatching {
                 XposedHelpers.callMethod(wct, "setWindowingMode", token, WINDOWING_MODE_FREEFORM)
-                XposedHelpers.callMethod(wct, "setBounds", token, rect)
+                if (HyperOsCompat.isAvailable) {
+                    HyperOsCompat.setTaskFrame(wct, token, rect, targetScale)
+                } else {
+                    XposedHelpers.callMethod(wct, "setBounds", token, rect)
+                }
                 applyTransaction(organizer, wct)
                 HookGuard.info("BRIDGE.ADJUST_WCT_FREEFORM task=$taskId rect=$rect")
                 true
@@ -675,13 +698,11 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
         val organizer = shellTaskOrganizer
         if (organizer != null) {
             val reorderedHome = runCatching {
-                val homeInfo = XposedHelpers.callMethod(organizer, "getHomeOrRecentsTaskInfo")
-                    as? ActivityManager.RunningTaskInfo ?: return@runCatching false
-                val homeToken = XposedHelpers.getObjectField(homeInfo, "token") ?: return@runCatching false
+                val homeToken = resolveHomeToken(organizer) ?: return@runCatching false
                 val wct = newWindowContainerTransaction() ?: return@runCatching false
                 XposedHelpers.callMethod(wct, "reorder", homeToken, true)
                 applyTransaction(organizer, wct)
-                HookGuard.info("BRIDGE.SHOW_DESKTOP via homeTask=${homeInfo.taskId}")
+                HookGuard.info("BRIDGE.SHOW_DESKTOP via home task")
                 true
             }.getOrDefault(false)
             if (reorderedHome) return
@@ -721,7 +742,11 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
         val organizer = shellTaskOrganizer ?: return emptyList()
         return runCatching {
             @Suppress("UNCHECKED_CAST")
-            val list = XposedHelpers.callMethod(organizer, "getRunningTasks") as? List<ActivityManager.RunningTaskInfo>
+            val list = if (HyperOsCompat.isAvailable) {
+                XposedHelpers.callMethod(organizer, "getRunningTasks", Display.DEFAULT_DISPLAY)
+            } else {
+                XposedHelpers.callMethod(organizer, "getRunningTasks")
+            } as? List<ActivityManager.RunningTaskInfo>
             list.orEmpty()
         }.getOrDefault(emptyList())
     }
@@ -764,6 +789,16 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
         task: StageTask,
         boundsOverride: WindowBounds? = null,
     ) {
+        if (HyperOsCompat.isAvailable && isTaskCurrentlyFlexibleBounds(organizer, task.taskId)) {
+            val restoredLive = runCatching {
+                val token = resolveTaskToken(organizer, task.taskId) ?: return@runCatching false
+                val transaction = newWindowContainerTransaction() ?: return@runCatching false
+                setHyperOsRestoreFrame(transaction, token, task, boundsOverride)
+                applyTransaction(organizer, transaction)
+                true
+            }.onFailure { HookGuard.warn("BRIDGE HyperOS live restore failed", it) }.getOrDefault(false)
+            if (restoredLive) return
+        }
         val memorized = StageNativeRuntime.getMemorizedGeometry(task.taskId, task.packageName)
         val targetBounds = boundsOverride?.takeIf { !it.isEmpty }
             ?: memorized?.bounds?.takeIf { !it.isEmpty }
@@ -781,7 +816,7 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
                     launchMode,
                 )
             }
-            applyColorOsLaunchBounds(options, targetBounds, targetScale)
+            applyLaunchBounds(options, targetBounds, targetScale)
 
             val atmClass = Class.forName("android.app.ActivityTaskManager")
             val service = XposedHelpers.callStaticMethod(atmClass, "getService")
@@ -801,6 +836,12 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
             runCatching {
                 val token = resolveTaskToken(organizer, task.taskId) ?: return
                 val wct = newWindowContainerTransaction() ?: return
+                if (HyperOsCompat.isAvailable) {
+                    XposedHelpers.callMethod(wct, "setHidden", token, false)
+                    XposedHelpers.callMethod(wct, "setWindowingMode", token, WINDOWING_MODE_FREEFORM)
+                    val rect = Rect(targetBounds.left, targetBounds.top, targetBounds.right, targetBounds.bottom)
+                    HyperOsCompat.setTaskFrame(wct, token, rect, targetScale)
+                }
                 XposedHelpers.callMethod(wct, "reorder", token, true)
                 applyTransaction(organizer, wct)
                 HookGuard.info("BRIDGE.RESTORE_FALLBACK_REORDER task=${task.taskId}")
@@ -811,15 +852,38 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
         // adjust call only causes a visible flicker.
     }
 
+    private fun setHyperOsRestoreFrame(
+        transaction: Any,
+        token: Any,
+        task: StageTask,
+        boundsOverride: WindowBounds?,
+    ) {
+        val saved = StageNativeRuntime.getMemorizedGeometry(task.taskId, task.packageName)
+        val bounds = boundsOverride ?: saved?.bounds ?: task.bounds
+        if (!task.isMiniFloating && !bounds.isEmpty) {
+            val scale = if (boundsOverride != null) 1f else saved?.scale ?: 1f
+            XposedHelpers.callMethod(transaction, "setWindowingMode", token, WINDOWING_MODE_FREEFORM)
+            HyperOsCompat.setTaskFrame(transaction, token, Rect(bounds.left, bounds.top, bounds.right, bounds.bottom), scale)
+        }
+        XposedHelpers.callMethod(transaction, "setHidden", token, false)
+        XposedHelpers.callMethod(transaction, "reorder", token, true)
+    }
+
     private fun resolveHomeToken(organizer: Any): Any? = runCatching {
-        val homeInfo = XposedHelpers.callMethod(organizer, "getHomeOrRecentsTaskInfo")
-            as? ActivityManager.RunningTaskInfo ?: return null
+        val homeInfo = if (HyperOsCompat.isAvailable) {
+            queryLiveRunningTasks().firstOrNull {
+                XposedHelpers.callMethod(it, "getActivityType") == ACTIVITY_TYPE_HOME
+            }
+        } else {
+            XposedHelpers.callMethod(organizer, "getHomeOrRecentsTaskInfo") as? ActivityManager.RunningTaskInfo
+        } ?: return null
         XposedHelpers.getObjectField(homeInfo, "token")
     }.getOrNull()
 
     private fun isTaskCurrentlyFlexibleBounds(organizer: Any, taskId: Int): Boolean = runCatching {
         val info = XposedHelpers.callMethod(organizer, "getRunningTaskInfo", taskId)
             as? ActivityManager.RunningTaskInfo ?: return false
+        if (HyperOsCompat.isAvailable) return StageNativeRuntime.extractWindowingMode(info) == WINDOWING_MODE_FREEFORM
         val bounds = StageNativeRuntime.extractBounds(info)
         if (bounds.isEmpty) return false
         val ctx = appContext()
@@ -843,6 +907,7 @@ class ColorOsNativeWindowBridge : NativeWindowBridge {
     companion object {
         private const val CONCURRENT_HANDOFF_MS = 25L
         private const val WINDOWING_MODE_FREEFORM = 5
+        private const val ACTIVITY_TYPE_HOME = 2
         private const val DISABLE_HOME = 0x00200000
         private const val DISABLE_RECENT = 0x01000000
         private const val KEY_LAUNCH_SCENARIO = "androidx.activity.LaunchScenario"

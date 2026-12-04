@@ -1,10 +1,14 @@
 package dev.stagelab.nativehook.xposed
 
+import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Process
+import android.os.UserHandle
 import android.view.View
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import dev.stagelab.nativehook.bridge.StageNativeRuntime
 import dev.stagelab.nativehook.compat.OplusCompatAdapter
@@ -20,6 +24,7 @@ import dev.stagelab.nativehook.compat.OplusCompatAdapter
  */
 object LauncherDockHook {
 
+    const val MIUI_LAUNCHER_CLASS = "com.miui.home.launcher.Launcher"
     private const val TASKBAR_ACTIVITY_CONTEXT = "com.android.launcher3.taskbar.TaskbarActivityContext"
     private const val TASKBAR_DRAG_CONTROLLER = "com.android.launcher3.taskbar.TaskbarDragController"
     private const val OPLUS_ITEM_CLICK_HANDLER = "com.android.launcher3.touch.OplusItemClickHandler"
@@ -37,6 +42,61 @@ object LauncherDockHook {
         hookTaskbarItemClick(classLoader)
         hookWorkspaceIconClick(classLoader)
         hookTaskbarDragMergeHint(classLoader)
+    }
+
+    fun installHyperOs(classLoader: ClassLoader) {
+        val launcher = XposedHelpers.findClassIfExists(MIUI_LAUNCHER_CLASS, classLoader) ?: return
+        HookGuard.safeRun("HyperOS launcher launch entry") {
+            // MIX Fold 4 declares this method on BaseLauncher, inherited by Launcher.
+            val method = XposedHelpers.findMethodExactIfExists(
+                launcher,
+                "startActivity",
+                Intent::class.java,
+                Any::class.java,
+                View::class.java,
+                ActivityOptions::class.java,
+            ) ?: launcher.superclass?.let { parent ->
+                XposedHelpers.findMethodExactIfExists(
+                    parent,
+                    "startActivity",
+                    Intent::class.java,
+                    Any::class.java,
+                    View::class.java,
+                    ActivityOptions::class.java,
+                )
+            } ?: return@safeRun
+
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!isActive()) return
+                    HookGuard.safeRun("HyperOS launcher app click") {
+                        val intent = param.args[0] as? Intent ?: return@safeRun
+                        if (intent.action != Intent.ACTION_MAIN || !intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+                            return@safeRun
+                        }
+                        val item = param.args[1] ?: return@safeRun
+                        val view = param.args[2] as? View ?: return@safeRun
+                        val itemType = runCatching { XposedHelpers.getIntField(item, "itemType") }
+                            .getOrElse { XposedHelpers.callMethod(item, "getItemType") as? Int }
+                        if (itemType != 0) return@safeRun
+                        val user = runCatching { XposedHelpers.callMethod(item, "getUser") as? UserHandle }
+                            .getOrNull()
+                            ?: runCatching { XposedHelpers.getObjectField(item, "user") as? UserHandle }.getOrNull()
+                            ?: return@safeRun
+                        if (user != Process.myUserHandle()) return@safeRun
+                        val pkg = intent.component?.packageName ?: return@safeRun
+                        if (!StageNativeRuntime.isManagedUserApp(pkg)) return@safeRun
+                        view.context.sendBroadcast(Intent(StageNativeRuntime.ACTION_STAGE_CMD).apply {
+                            setPackage("com.android.systemui")
+                            putExtra("cmd", "launch")
+                            putExtra("pkg", pkg)
+                        })
+                        param.result = null
+                    }
+                }
+            })
+            HookGuard.info("HyperOS launcher app launches bound to ${method.declaringClass.name}#startActivity")
+        }
     }
 
     private fun hookWorkspaceIconClick(classLoader: ClassLoader) {

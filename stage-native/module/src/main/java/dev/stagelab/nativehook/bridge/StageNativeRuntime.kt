@@ -24,11 +24,13 @@ import dev.stagelab.nativecore.StageSession
 import dev.stagelab.nativecore.StageTask
 import dev.stagelab.nativecore.StageTransitionController
 import dev.stagelab.nativecore.WindowBounds
+import dev.stagelab.nativehook.compat.HyperOsCompat
 import dev.stagelab.nativehook.ui.StageLayoutMetrics
 import dev.stagelab.nativehook.ui.StageModeNotificationHelper
 import dev.stagelab.nativehook.ui.dock.StageDockOverlayController
 import dev.stagelab.nativehook.ui.strip.RecentStripOverlayController
 import dev.stagelab.nativehook.xposed.HookGuard
+import dev.stagelab.nativehook.xposed.HyperOsLauncherStartHook
 import dev.stagelab.nativehook.xposed.SystemServerFlexibleHook
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -192,6 +194,24 @@ object StageNativeRuntime {
     @Volatile
     private var lastSyncedSysEnabled: Boolean? = null
 
+    private var lastSyncedHyperOsBounds: WindowBounds? = null
+
+    private fun syncHyperOsLauncher() {
+        if (!HyperOsCompat.isAvailable || !receiverRegistered.get()) return
+        val context = AndroidAppHelper.currentApplication()?.applicationContext ?: return
+        val bounds = if (stageManagerEnabled && !isDeviceLocked) {
+            bridge.computePrimaryStageBounds(stripVisible = !recentController.isHiddenByUserSetting)
+        } else WindowBounds.EMPTY
+        if (lastSyncedHyperOsBounds == bounds) return
+        runCatching {
+            context.sendBroadcast(Intent(HyperOsLauncherStartHook.ACTION_SYNC).apply {
+                setPackage("android")
+                if (!bounds.isEmpty) putExtra("bounds", Rect(bounds.left, bounds.top, bounds.right, bounds.bottom))
+            })
+            lastSyncedHyperOsBounds = bounds
+        }.onFailure { HookGuard.warn("HyperOS launcher bounds sync failed", it) }
+    }
+
     private fun syncSystemServerStageMode(context: Context?, enabled: Boolean) {
         if (context == null || lastSyncedSysEnabled == enabled) return
         lastSyncedSysEnabled = enabled
@@ -230,6 +250,7 @@ object StageNativeRuntime {
     private val taskGeometryMemory = ConcurrentHashMap<Pair<Boolean, Int>, SavedGeometry>()
     private val pkgGeometryMemory = ConcurrentHashMap<Pair<Boolean, String>, SavedGeometry>()
     private val stageOrientedLandscape = ConcurrentHashMap<String, Boolean>()
+    private val stageDisplaySizes = ConcurrentHashMap<String, Pair<Int, Int>>()
     private val taskAppearedAtMs = ConcurrentHashMap<Int, Long>()
     private val lastPromotedAtMs = ConcurrentHashMap<Int, Long>()
     private val recentlyClosedTaskUntilMs = ConcurrentHashMap<Int, Long>()
@@ -337,8 +358,11 @@ object StageNativeRuntime {
         val stageId = registry.findStageIdForTask(first.taskId) ?: return emptyMap()
         val curLand = isCurrentLandscape()
         val recordedLand = stageOrientedLandscape[stageId]
-        if (recordedLand == null || recordedLand == curLand) return emptyMap()
         val snap = resolveDisplaySnap() ?: return emptyMap()
+        val sizeChanged = HyperOsCompat.isAvailable && stageDisplaySizes[stageId]?.let {
+            it != (snap.widthPx to snap.heightPx)
+        } == true
+        if (!sizeChanged && (recordedLand == null || recordedLand == curLand)) return emptyMap()
         return computeLayoutTargetsForTasks(
             tasks = incomingTasks,
             snap = snap,
@@ -349,7 +373,13 @@ object StageNativeRuntime {
     fun markIncomingStageOriented(incomingTasks: List<StageTask>) {
         val first = incomingTasks.firstOrNull() ?: return
         val stageId = registry.findStageIdForTask(first.taskId) ?: return
-        stageOrientedLandscape[stageId] = isCurrentLandscape()
+        rememberStageDisplay(stageId)
+    }
+
+    private fun rememberStageDisplay(stageId: String, snap: StageLayoutMetrics.DisplaySnapshot? = resolveDisplaySnap()) {
+        if (snap == null) return
+        stageOrientedLandscape[stageId] = snap.widthPx >= snap.heightPx
+        if (HyperOsCompat.isAvailable) stageDisplaySizes[stageId] = snap.widthPx to snap.heightPx
     }
 
     private fun relayoutActiveStageForOrientation(
@@ -361,7 +391,7 @@ object StageNativeRuntime {
         val active = session.activeStage ?: return
         val snap = StageLayoutMetrics.resolveDisplaySnapshot(context)
         val curLand = snap.widthPx >= snap.heightPx
-        stageOrientedLandscape[active.stageId] = curLand
+        rememberStageDisplay(active.stageId, snap)
 
         val visibleTasks = active.tasks.filterNot { isTaskTuckedFloatHandle(it.taskId) }
         if (visibleTasks.isEmpty()) return
@@ -468,6 +498,7 @@ object StageNativeRuntime {
     fun isTaskTuckedFloatHandle(taskId: Int): Boolean = tuckedFloatHandleTaskIds.contains(taskId)
 
     fun isTuckedFloatHandleTaskInfo(taskInfo: ActivityManager.RunningTaskInfo): Boolean {
+        if (HyperOsCompat.isAvailable) return HyperOsCompat.isPinned(taskInfo)
         val extra = extractOplusExtraBundle(taskInfo)
         if (extra != null) {
             if (extra.getInt("flexible_state", 1) == 4) return true
@@ -503,7 +534,11 @@ object StageNativeRuntime {
             "ui.windowMode",
             if (fwmOk) dev.stagelab.nativehook.compat.OplusCompatAdapter.Status.HIT
             else dev.stagelab.nativehook.compat.OplusCompatAdapter.Status.FALLBACK,
-            if (fwmOk) "ColorOS Flexible (100)" else "AOSP Freeform (5)",
+            when {
+                fwmOk -> "ColorOS Flexible (100)"
+                HyperOsCompat.isAvailable -> "HyperOS Freeform (5)"
+                else -> "AOSP Freeform (5)"
+            },
         )
         dev.stagelab.nativehook.compat.OplusCompatAdapter.persistProbesToFile(
             dev.stagelab.nativehook.compat.OplusCompatAdapter.UI_DIAG_PATH,
@@ -551,6 +586,20 @@ object StageNativeRuntime {
                 addAction(dev.stagelab.nativehook.xposed.SystemServerFlexibleHook.ACTION_TUCKED_TASKS_SYNC)
             }
             ctx.registerReceiver(commandReceiver, filter, Context.RECEIVER_EXPORTED)
+            if (HyperOsCompat.isAvailable) {
+                ctx.registerReceiver(
+                    object : BroadcastReceiver() {
+                        override fun onReceive(context: Context, intent: Intent) {
+                            lastSyncedHyperOsBounds = null
+                            syncHyperOsLauncher()
+                        }
+                    },
+                    IntentFilter(HyperOsLauncherStartHook.ACTION_REQUEST_SYNC),
+                    "android.permission.STATUS_BAR_SERVICE",
+                    null,
+                    Context.RECEIVER_EXPORTED,
+                )
+            }
             ctx.registerReceiver(
                 gestureCloseReceiver,
                 IntentFilter(SystemServerFlexibleHook.ACTION_GESTURE_WINDOW_CLOSED),
@@ -579,6 +628,7 @@ object StageNativeRuntime {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         isDeviceLocked = true
+                        syncHyperOsLauncher()
                         stripOverlay.detach()
                         dockOverlay.detach()
                         bridge.setSystemNavigationLocked(false)
@@ -816,7 +866,7 @@ object StageNativeRuntime {
         if (isTaskFocused(taskInfo)) {
             transitionController.onNativeTaskFocused(taskInfo.taskId)
         }
-        session.activeStageId?.let { stageOrientedLandscape[it] = isCurrentLandscape() }
+        session.activeStageId?.let { rememberStageDisplay(it) }
 
         // Only auto-tile regular merged windows; Smart Sidebar / mini floating windows keep their
         // own floating position & scale on top of the workspace without disturbing tiled windows.
@@ -826,12 +876,58 @@ object StageNativeRuntime {
 
         // If an app was launched fullscreen from outside (e.g. notification shade / deep link) while
         // Stage Manager is enabled, seamlessly promote it into a widescreen Flexible Stage window.
-        if (stageManagerEnabled && isFullScreenBounds(stageTask.bounds) && isTaskFocused(taskInfo)) {
+        if (stageManagerEnabled && isFullscreenTask(stageTask) && isTaskFocused(taskInfo)) {
             promoteIfNotDebounced(taskInfo.taskId, pkg)
         }
 
         logSession("ON_APPEARED(t=${taskInfo.taskId},merge=$effectiveMerge,mini=$isMiniLaunch)", session)
         updateStripUi(session)
+    }
+
+    fun dispatchHyperOsTask(taskInfo: ActivityManager.RunningTaskInfo, vanished: Boolean = false) {
+        // Shell callbacks and stage commands must mutate the registry on the same thread.
+        val switchPendingAtDispatch = bridge.isSwitchShowPending()
+        mainHandler.post {
+            HookGuard.safeRun("HyperOS task callback") {
+                syncHyperOsLauncher()
+                if (vanished) {
+                    onNativeTaskVanished(taskInfo)
+                    return@safeRun
+                }
+                if (!stageManagerEnabled || isDeviceLocked ||
+                    XposedHelpers.getIntField(taskInfo, "displayId") != Display.DEFAULT_DISPLAY
+                ) return@safeRun
+                val pkg = resolvePkg(taskInfo)
+                if (pkg == HyperOsCompat.LAUNCHER_PACKAGE && isTaskFocused(taskInfo)) {
+                    bridge.notifyLauncherBackdrop(true)
+                }
+                if (!isManagedUserApp(pkg)) return@safeRun
+                val taskId = taskInfo.taskId
+                val mode = extractWindowingMode(taskInfo)
+                val supportedMode = mode == StageTask.WINDOWING_MODE_FREEFORM ||
+                    mode == StageTask.WINDOWING_MODE_FULLSCREEN
+                val closing = System.currentTimeMillis() < (recentlyClosedTaskUntilMs[taskId] ?: 0L) &&
+                    !pendingLaunches.containsKey(pkg)
+                val canTakeFocus = supportedMode && !closing && isTaskVisible(taskInfo) &&
+                    isTaskFocused(taskInfo) && !HyperOsCompat.isPinned(taskInfo)
+                when (transitionController.resolveTaskHandoff(
+                    taskId, canTakeFocus, switchPendingAtDispatch || bridge.isSwitchShowPending(),
+                )) {
+                    StageTransitionController.TaskHandoff.IGNORE -> Unit
+                    StageTransitionController.TaskHandoff.UPDATE -> onNativeTaskInfoChanged(taskInfo)
+                    StageTransitionController.TaskHandoff.ADOPT -> {
+                        dockOverlay.dismissAppSearchIfShowing()
+                        onNativeTaskAppeared(taskInfo)
+                    }
+                    StageTransitionController.TaskHandoff.ACTIVATE_OWNER -> {
+                        val owner = registry.findStageForTask(taskId) ?: return@safeRun
+                        // Use the saved frame when a native launch brings a parked task forward.
+                        transitionController.switchToStage(owner.stageId)
+                        updateStripUiImmediate(registry.snapshot())
+                    }
+                }
+            }
+        }
     }
 
     fun onNativeTaskInfoChanged(taskInfo: ActivityManager.RunningTaskInfo) {
@@ -868,7 +964,7 @@ object StageNativeRuntime {
             if (!offEdge) {
                 tuckedFloatHandleTaskIds.remove(taskInfo.taskId)
                 val sc = extractFlexibleScale(taskInfo)
-                if (!stageTask.bounds.isEmpty) {
+                if (!stageTask.bounds.isEmpty && (!HyperOsCompat.isAvailable || !isFullscreenTask(stageTask))) {
                     val land = isCurrentLandscape()
                     val fitsViewport = stageTask.bounds.right <= sw + 80 &&
                         stageTask.bounds.bottom <= sh + 80
@@ -888,7 +984,9 @@ object StageNativeRuntime {
         // External notification fullscreen launch: park previous active Stage and promote to Stage Manager.
         // (Active Stage drag-to-fullscreen is already intercepted cleanly inside system_server via
         //  canFullscreenTask/stopScaleAndToFullScreen so it never collides with a running transition.)
-        if (stageManagerEnabled && stageTask.isVisible && isTaskFocused(taskInfo) && !isClosingTeardown && isFullScreenBounds(stageTask.bounds)) {
+        if (!HyperOsCompat.isAvailable && stageManagerEnabled && stageTask.isVisible && isTaskFocused(taskInfo) &&
+            !isClosingTeardown && isFullscreenTask(stageTask)
+        ) {
             val currentActive = registry.getActiveStage()
             val isAlreadyInActiveStage = currentActive != null && currentActive.containsTask(taskInfo.taskId)
             if (!isAlreadyInActiveStage) {
@@ -1093,6 +1191,7 @@ object StageNativeRuntime {
     }
 
     private fun updateStripUi(session: StageSession) {
+        syncHyperOsLauncher()
         val ctx = runCatching { AndroidAppHelper.currentApplication()?.applicationContext }.getOrNull()
         if (isDeviceLocked || !stageManagerEnabled) {
             stripOverlay.detach()
@@ -1269,7 +1368,7 @@ object StageNativeRuntime {
         val regularTasks = active.tasks.filterNot { it.isMiniFloating }
         val count = regularTasks.size
         val targetStageId = active.stageId
-        stageOrientedLandscape[targetStageId] = isCurrentLandscape()
+        rememberStageDisplay(targetStageId)
         if (count < 2) {
             stagesNeedingTileConverge.remove(targetStageId)
             return
@@ -1286,7 +1385,7 @@ object StageNativeRuntime {
                 if (curActive.stageId != targetStageId || curRegularIds != expectedTaskIds) return@Runnable
 
                 val curLand = isCurrentLandscape()
-                stageOrientedLandscape[targetStageId] = curLand
+                rememberStageDisplay(targetStageId)
                 val targetMap = computeMultiColumnTargetMap(expectedTaskIds)
                 markProgrammaticTransition(900L)
                 var anyFailed = false
@@ -1353,7 +1452,14 @@ object StageNativeRuntime {
         return b.left == 0 && b.top == 0 && b.right == sw && b.bottom == sh
     }
 
+    private fun isFullscreenTask(task: StageTask): Boolean = if (HyperOsCompat.isAvailable) {
+        task.windowingMode == StageTask.WINDOWING_MODE_FULLSCREEN
+    } else {
+        isFullScreenBounds(task.bounds)
+    }
+
     fun extractFlexibleScale(taskInfo: ActivityManager.RunningTaskInfo): Float {
+        if (HyperOsCompat.isAvailable) return HyperOsCompat.taskScale(taskInfo) ?: 1f
         return runCatching {
             val extra = extractOplusExtraBundle(taskInfo)
             val bundleScale = dev.stagelab.nativehook.compat.OplusCompatAdapter.extractBundleFloat(
@@ -1519,7 +1625,8 @@ object StageNativeRuntime {
             pkg == "com.android.launcher3" ||
             pkg == "com.oppo.launcher" ||
             pkg == "com.oneplus.launcher" ||
-            pkg == "com.oplus.launcher"
+            pkg == "com.oplus.launcher" ||
+            pkg == HyperOsCompat.LAUNCHER_PACKAGE
 
     fun isManagedUserApp(pkg: String): Boolean {
         if (pkg.isBlank()) return false

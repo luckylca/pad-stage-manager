@@ -49,12 +49,12 @@ StageLab Native brings a native, 120fps iPadOS-style **Stage Manager** experienc
 |---|---|
 | **Android Versions** | **Android 13 – 17** (API 33 – 37), `minSdk = 33`, `targetSdk = 36` |
 | **Framework** | **LSPosed / Vector** (`xposedminversion = 82`) |
-| **Xposed Scope** | `system` (Android System), `com.android.systemui`, `com.android.launcher` |
-| **ROM Integration** | **ColorOS 13 – 17 / OxygenOS / realme UI** (native Flexible Window tier) + **AOSP Freeform** (`WCT#setBounds` / `WINDOWING_MODE_FREEFORM` fallback) |
+| **Xposed Scope** | `system`, `com.android.systemui`, and the device's launcher (`com.android.launcher` or `com.miui.home`) |
+| **ROM Integration** | **ColorOS 13 – 17 / OxygenOS / realme UI** native Flexible Window, **HyperOS 2 – 4** Xiaomi Freeform compatibility (static firmware checks), **AOSP Freeform** standard window APIs |
 | **Form Factors** | Foldables (`Compact`), 8.8" Mini Tablets (`OPPO Pad mini`), 11"–12.1" Standard Tablets, 13.2"+ Pro Tablets |
 | **Live Verified Hardware** | OPPO Pad mini (`OPD2515`), ColorOS `V17.0.0`, Android 17 (API 37), `1680×2520 @ 120 Hz` |
 
-> Note: On non-ColorOS or AOSP builds where `FlexibleWindowManager` is absent, StageLab automatically falls back to standard `WindowContainerTransaction#setBounds` + `WINDOWING_MODE_FREEFORM`. Check the **Diagnostics** card inside the app to inspect active probes on your ROM.
+> StageLab uses standard `WindowContainerTransaction#setBounds` and `WINDOWING_MODE_FREEFORM` on AOSP. The **Diagnostics** card shows the hooks found on your ROM.
 
 ## Installation
 
@@ -65,7 +65,7 @@ StageLab Native brings a native, 120fps iPadOS-style **Stage Manager** experienc
 3. Open **LSPosed / Vector**, enable **StageLab Native (`io.github.luckylca.stagelab`)**, and verify the target scope includes:
    - `system` (System Framework)
    - `com.android.systemui` (System UI)
-   - `com.android.launcher` (System Launcher)
+   - `com.android.launcher` (ColorOS) or `com.miui.home` (Xiaomi)
 4. Reboot (or soft-reboot via KernelSU/LSPosed) once after enabling or updating the module.
 5. Open **StageLab Native** and toggle **Enable Stage Manager** (notification permission allows the quick one-tap exit notification).
 

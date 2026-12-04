@@ -19,7 +19,7 @@ For full user documentation, screenshots, and LSPosed Release installation, see 
 In LSPosed / Vector (`xposedscope`), select:
 - `system`
 - `com.android.systemui`
-- `com.android.launcher`
+- `com.android.launcher` on ColorOS or `com.miui.home` on HyperOS
 
 ## Build & Test
 

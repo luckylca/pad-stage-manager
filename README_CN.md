@@ -45,8 +45,8 @@ StageLab Native 基于系统原生 `ShellTaskOrganizer`、`WindowContainerTransa
 |---|---|
 | **Android 版本** | **Android 13 – 17**（API 33 – 37，APK `minSdk = 33`） |
 | **Xposed 框架** | **LSPosed / Vector**（`xposedminversion = 82`） |
-| **推荐作用域（Scope）** | `system`（系统框架）、`com.android.systemui`（系统界面）、`com.android.launcher`（系统桌面） |
-| **系统适配路径** | **ColorOS 13 – 17 / OxygenOS / realme UI**（原生 Flexible Window 路径）+ **AOSP Freeform**（自动降级 `WCT#setBounds` / `WINDOWING_MODE_FREEFORM` 兜底） |
+| **推荐作用域（Scope）** | `system`、`com.android.systemui`，以及设备的桌面包 `com.android.launcher` 或 `com.miui.home` |
+| **系统适配路径** | **ColorOS 13 – 17 / OxygenOS / realme UI** 原生浮窗，**HyperOS 2 – 4** 小米浮窗适配（固件静态验证），**AOSP Freeform** 标准窗口接口 |
 | **屏幕形态与避让** | 折叠屏（`Foldable/Compact`）、8.8 寸小平板（`Mini Tablet`）、11–12.1 寸平板（`Standard Tablet`）、13.2 寸+大平板（`Large Tablet`），自动计算挖孔与三键导航栏安全区 |
 | **真机实测基准** | OPPO Pad mini (`OPD2515`)，Android 17 (API 37)，ColorOS `V17.0.0`，`1680×2520 @ 120 Hz` |
 
@@ -58,7 +58,7 @@ StageLab Native 基于系统原生 `ShellTaskOrganizer`、`WindowContainerTransa
 2. 打开 **LSPosed / Vector**，勾选启用 **StageLab Native (`io.github.luckylca.stagelab`)**，确认作用域已勾选：
    - `system`（系统框架）
    - `com.android.systemui`（系统界面）
-   - `com.android.launcher`（系统桌面）
+   - `com.android.launcher`（ColorOS 桌面）或 `com.miui.home`（小米桌面）
 3. 重启或软重启设备一次（注意避免误触丢 Root 的冷重启方案，KernelSU 环境推荐使用 `ksud soft-reboot`）。
 4. 打开桌面的 **StageLab Native** 应用，授予通知权限后打开 **“启用台前调度”** 开关即可进入工作台模式；需要退出时点击常驻通知或返回首页关闭开关即可。
 

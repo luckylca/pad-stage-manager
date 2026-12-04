@@ -78,6 +78,24 @@ class StageStateMachineTest {
     }
 
     @Test
+    fun nativeHandoffWaitsForFocusAndSuppressesFocusFromAnInFlightSwitch() {
+        val bridge = RecordingNativeWindowBridge()
+        val controller = StageTransitionController(StageRegistry(), bridge)
+        val taskA = StageTask(10, "pkg.a", bounds = WindowBounds(100, 80, 900, 700))
+        val taskB = StageTask(20, "pkg.b")
+        assertEquals(StageTransitionController.TaskHandoff.IGNORE, controller.resolveTaskHandoff(10, false, false))
+        assertEquals(StageTransitionController.TaskHandoff.ADOPT, controller.resolveTaskHandoff(10, true, false))
+        val stageA = controller.onNativeTaskAppeared(taskA).activeStageId!!
+        assertEquals(StageTransitionController.TaskHandoff.UPDATE, controller.resolveTaskHandoff(10, true, false))
+        controller.onNativeTaskAppeared(taskB)
+        assertEquals(StageTransitionController.TaskHandoff.UPDATE, controller.resolveTaskHandoff(10, true, true))
+        assertEquals(StageTransitionController.TaskHandoff.ACTIVATE_OWNER, controller.resolveTaskHandoff(10, true, false))
+        controller.switchToStage(stageA)
+        assertEquals(taskA.bounds, bridge.switches.single().first.single().bounds)
+        assertEquals(listOf(20), bridge.switches.single().second.map { it.taskId })
+    }
+
+    @Test
     fun s1_launchNewAppCreatesStageAndMovesPreviousToRecentTop() {
         val clock = FakeClock()
         val bridge = RecordingNativeWindowBridge()

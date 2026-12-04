@@ -16,6 +16,17 @@ class StageTransitionController(
     val registry: StageRegistry,
     private val bridge: NativeWindowBridge = NoOpNativeWindowBridge(),
 ) {
+    enum class TaskHandoff { IGNORE, UPDATE, ADOPT, ACTIVATE_OWNER }
+
+    fun resolveTaskHandoff(taskId: Int, canTakeFocus: Boolean, switchPending: Boolean): TaskHandoff {
+        val owner = registry.findStageForTask(taskId)
+        return when {
+            owner == null -> if (canTakeFocus) TaskHandoff.ADOPT else TaskHandoff.IGNORE
+            canTakeFocus && !owner.isActive && !switchPending -> TaskHandoff.ACTIVATE_OWNER
+            else -> TaskHandoff.UPDATE
+        }
+    }
+
     private var zOrderCounter: Int = 0
 
     private fun nextZOrder(): Int = ++zOrderCounter

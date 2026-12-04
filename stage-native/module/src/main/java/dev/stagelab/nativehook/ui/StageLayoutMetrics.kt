@@ -97,15 +97,17 @@ object StageLayoutMetrics {
             }
         }
         return DisplaySnapshot(
-            widthPx = dm.widthPixels.coerceAtLeast(800),
-            heightPx = dm.heightPixels.coerceAtLeast(600),
+            widthPx = dm.widthPixels.takeIf { it > 0 } ?: 800,
+            heightPx = dm.heightPixels.takeIf { it > 0 } ?: 600,
             density = density,
         )
     }
 
-    fun fromContext(context: Context, stripVisible: Boolean = true): Metrics {
-        val snap = resolveDisplaySnapshot(context)
-        return compute(
+    fun fromContext(context: Context, stripVisible: Boolean = true): Metrics =
+        compute(resolveDisplaySnapshot(context), stripVisible)
+
+    fun compute(snap: DisplaySnapshot, stripVisible: Boolean = true): Metrics =
+        compute(
             screenW = snap.widthPx,
             screenH = snap.heightPx,
             density = snap.density,
@@ -115,7 +117,6 @@ object StageLayoutMetrics {
             safeRightPx = snap.safeRightPx,
             safeBottomPx = snap.safeBottomPx,
         )
-    }
 
     fun compute(
         screenW: Int,
@@ -127,8 +128,8 @@ object StageLayoutMetrics {
         safeRightPx: Int = 0,
         safeBottomPx: Int = 0,
     ): Metrics {
-        val safeW = screenW.coerceAtLeast(720)
-        val safeH = screenH.coerceAtLeast(600)
+        val safeW = screenW.coerceAtLeast(1)
+        val safeH = screenH.coerceAtLeast(1)
         val safeDensity = density.coerceIn(1.0f, 4.5f)
         val isLandscape = safeW >= safeH
         val shortEdgeDp = min(safeW, safeH) / safeDensity
@@ -163,13 +164,13 @@ object StageLayoutMetrics {
         // Symmetrical left/right margins + cutout awareness
         val sideGapPx = ((if (isLandscape) 19f else 14f) * safeDensity).toInt()
         val defaultTopPx = ((if (isLandscape) 31f else 34f) * safeDensity).toInt()
-        val topPx = max(defaultTopPx, safeTopPx + (4f * safeDensity).toInt())
-
         val minNonStripLeft = max(sideGapPx, safeLeftPx + (10f * safeDensity).toInt())
-        val leftPx = if (stripVisible) stripVisualRightPx + sideGapPx else minNonStripLeft
+        val leftMargin = if (stripVisible) stripVisualRightPx + sideGapPx else minNonStripLeft
         val rightEdgeMargin = max(sideGapPx, safeRightPx + (10f * safeDensity).toInt())
-        val rightPx = (safeW - rightEdgeMargin).coerceAtLeast(leftPx + (280f * safeDensity).toInt())
-        val bottomPx = (safeH - bottomReservedPx).coerceAtLeast(topPx + (280f * safeDensity).toInt())
+        val rightPx = (safeW - rightEdgeMargin).coerceIn(1, safeW)
+        val bottomPx = (safeH - bottomReservedPx).coerceIn(1, safeH)
+        val leftPx = leftMargin.coerceIn(0, rightPx - 1)
+        val topPx = max(defaultTopPx, safeTopPx + (4f * safeDensity).toInt()).coerceIn(0, bottomPx - 1)
 
         val widthPct = when {
             isLandscape && deviceTier == DeviceTier.LARGE_TABLET -> 0.50f
@@ -233,21 +234,22 @@ object StageLayoutMetrics {
      */
     fun computeTiledRects(metrics: Metrics, count: Int): List<Rect> {
         val stage = metrics.mainStageRect
-        val n = count.coerceIn(1, 3)
+        val axisLength = if (metrics.isLandscape) stage.width() else stage.height()
+        val n = count.coerceIn(1, min(3, axisLength))
         if (n == 1) return listOf(Rect(stage))
-        val gap = if (n == 2) metrics.multiColGap2Px else metrics.multiColGap3Px
+        val preferredGap = if (n == 2) metrics.multiColGap2Px else metrics.multiColGap3Px
+        val gap = min(preferredGap, (axisLength - n) / (n - 1))
+        val tileSize = (axisLength - gap * (n - 1)) / n
         return if (metrics.isLandscape) {
-            val colW = ((stage.width() - gap * (n - 1)) / n).coerceAtLeast((140f * metrics.density).toInt())
             List(n) { i ->
-                val l = stage.left + i * (colW + gap)
-                val r = if (i == n - 1) stage.right else l + colW
+                val l = stage.left + i * (tileSize + gap)
+                val r = if (i == n - 1) stage.right else l + tileSize
                 Rect(l, stage.top, r, stage.bottom)
             }
         } else {
-            val rowH = ((stage.height() - gap * (n - 1)) / n).coerceAtLeast((160f * metrics.density).toInt())
             List(n) { i ->
-                val t = stage.top + i * (rowH + gap)
-                val b = if (i == n - 1) stage.bottom else t + rowH
+                val t = stage.top + i * (tileSize + gap)
+                val b = if (i == n - 1) stage.bottom else t + tileSize
                 Rect(stage.left, t, stage.right, b)
             }
         }

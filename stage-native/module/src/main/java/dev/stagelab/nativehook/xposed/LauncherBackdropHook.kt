@@ -1,6 +1,7 @@
 package dev.stagelab.nativehook.xposed
 
 import android.app.Activity
+import android.app.Instrumentation
 import android.app.WallpaperManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -42,7 +43,25 @@ object LauncherBackdropHook {
     @Volatile
     private var backdropActive = false
 
-    fun install(classLoader: ClassLoader) {
+    fun install(classLoader: ClassLoader, hyperOs: Boolean = false) {
+        if (hyperOs) {
+            HookGuard.safeRun("HyperOS launcher backdrop lifecycle") {
+                XposedHelpers.findAndHookMethod(
+                    Instrumentation::class.java,
+                    "callActivityOnResume",
+                    Activity::class.java,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val activity = param.args[0] as? Activity ?: return
+                            if (activity.componentName.className == LauncherDockHook.MIUI_LAUNCHER_CLASS) {
+                                bindLauncher(activity)
+                            }
+                        }
+                    },
+                )
+            }
+            return
+        }
         val cls = OplusCompatAdapter.findClassAny(
             "launcher.class.Launcher",
             classLoader,
@@ -56,24 +75,26 @@ object LauncherBackdropHook {
             override fun afterHookedMethod(param: MethodHookParam) {
                 HookGuard.safeRun("LauncherBackdropHook.lifecycle") {
                     val activity = param.thisObject as? Activity ?: return@safeRun
-                    launcherRef = WeakReference(activity)
-                    registerReceiverIfNeeded(activity.applicationContext)
-                    applyBackdropState(activity, backdropActive)
+                    bindLauncher(activity)
                 }
             }
         }
-        OplusCompatAdapter.hookMethodAny(
-            probeKey = "launcher.backdrop.onStart",
-            cls = cls,
-            nameCandidates = listOf("onStart"),
-            hook = resumeHook,
-        )
-        OplusCompatAdapter.hookMethodAny(
-            probeKey = "launcher.backdrop.onResume",
-            cls = cls,
-            nameCandidates = listOf("onResume"),
-            hook = resumeHook,
-        )
+        for (name in listOf("onStart", "onResume")) {
+            OplusCompatAdapter.hookMethodAny(
+                probeKey = "launcher.backdrop.$name",
+                cls = cls,
+                nameCandidates = listOf(name),
+                hook = resumeHook,
+            )
+        }
+    }
+
+    private fun bindLauncher(activity: Activity) {
+        HookGuard.safeRun("Launcher backdrop binding") {
+            launcherRef = WeakReference(activity)
+            registerReceiverIfNeeded(activity.applicationContext)
+            applyBackdropState(activity, backdropActive)
+        }
     }
 
     private fun registerReceiverIfNeeded(appContext: Context) {

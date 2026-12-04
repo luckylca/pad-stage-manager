@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.luckylca.stagelab"
         minSdk = 33
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.0.4"
     }
 
     signingConfigs {

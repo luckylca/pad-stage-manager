@@ -49,10 +49,12 @@ StageLab Native brings a native, 120fps iPadOS-style **Stage Manager** experienc
 |---|---|
 | **Android Versions** | **Android 13 – 17** (API 33 – 37), `minSdk = 33`, `targetSdk = 36` |
 | **Framework** | **LSPosed / Vector** (`xposedminversion = 82`) |
-| **Xposed Scope** | `system`, `com.android.systemui`, and the device's launcher (`com.android.launcher` or `com.miui.home`) |
+| **ColorOS Scope** | `system`, `com.android.systemui`, `com.android.launcher` |
+| **HyperOS Scope** | `system`, `com.android.systemui`, `com.miui.home` |
 | **ROM Integration** | **ColorOS 13 – 17 / OxygenOS / realme UI** native Flexible Window, **HyperOS 2 – 4** Xiaomi Freeform compatibility (static firmware checks), **AOSP Freeform** standard window APIs |
 | **Form Factors** | Foldables (`Compact`), 8.8" Mini Tablets (`OPPO Pad mini`), 11"–12.1" Standard Tablets, 13.2"+ Pro Tablets |
-| **Live Verified Hardware** | OPPO Pad mini (`OPD2515`), ColorOS `V17.0.0`, Android 17 (API 37), `1680×2520 @ 120 Hz` |
+| **On-device baseline** | OPPO Pad mini (`OPD2515`), ColorOS 17, Android 17 (API 37), `1680×2520 @ 120 Hz` |
+| **Static firmware checks** | ColorOS 17 on Find N5 (satellite edition), Find N6, Pad 4 Pro, Pad 5 Pro and Pad Air6. HyperOS 2, 3 and 4 on Xiaomi Pad 7 and HyperOS 3 on MIX Fold 4. |
 
 > StageLab uses standard `WindowContainerTransaction#setBounds` and `WINDOWING_MODE_FREEFORM` on AOSP. The **Diagnostics** card shows the hooks found on your ROM.
 
@@ -60,13 +62,13 @@ StageLab Native brings a native, 120fps iPadOS-style **Stage Manager** experienc
 
 > Migration from `dev.stagelab.nativehook`: disable the old Xposed module, reboot, uninstall it, then install and enable the new package. Android treats the new ID as a separate app.
 
-1. Download the latest APK from [GitHub Releases](https://github.com/luckylca/pad-stage-manager/releases) (or the LSPosed Module Repository once listed).
+1. Download the latest APK from [GitHub Releases](https://github.com/luckylca/pad-stage-manager/releases/latest) or the [LSPosed module repository](https://github.com/Xposed-Modules-Repo/io.github.luckylca.stagelab/releases/latest).
 2. Install the APK on your device.
 3. Open **LSPosed / Vector**, enable **StageLab Native (`io.github.luckylca.stagelab`)**, and verify the target scope includes:
    - `system` (System Framework)
    - `com.android.systemui` (System UI)
    - `com.android.launcher` (ColorOS) or `com.miui.home` (Xiaomi)
-4. Reboot (or soft-reboot via KernelSU/LSPosed) once after enabling or updating the module.
+4. After enabling or updating the module or changing its scope, use **Soft reboot** in KernelSU Manager if you use KernelSU.
 5. Open **StageLab Native** and toggle **Enable Stage Manager** (notification permission allows the quick one-tap exit notification).
 
 ### Emergency Disable / Recovery

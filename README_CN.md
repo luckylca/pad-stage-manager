@@ -45,21 +45,23 @@ StageLab Native 基于系统原生 `ShellTaskOrganizer`、`WindowContainerTransa
 |---|---|
 | **Android 版本** | **Android 13 – 17**（API 33 – 37，APK `minSdk = 33`） |
 | **Xposed 框架** | **LSPosed / Vector**（`xposedminversion = 82`） |
-| **推荐作用域（Scope）** | `system`、`com.android.systemui`，以及设备的桌面包 `com.android.launcher` 或 `com.miui.home` |
+| **ColorOS 推荐作用域** | `system`、`com.android.systemui`、`com.android.launcher` |
+| **HyperOS 推荐作用域** | `system`、`com.android.systemui`、`com.miui.home` |
 | **系统适配路径** | **ColorOS 13 – 17 / OxygenOS / realme UI** 原生浮窗，**HyperOS 2 – 4** 小米浮窗适配（固件静态验证），**AOSP Freeform** 标准窗口接口 |
 | **屏幕形态与避让** | 折叠屏（`Foldable/Compact`）、8.8 寸小平板（`Mini Tablet`）、11–12.1 寸平板（`Standard Tablet`）、13.2 寸+大平板（`Large Tablet`），自动计算挖孔与三键导航栏安全区 |
 | **真机实测基准** | OPPO Pad mini (`OPD2515`)，Android 17 (API 37)，ColorOS `V17.0.0`，`1680×2520 @ 120 Hz` |
+| **固件静态验证** | ColorOS 17 的 Find N5 卫星通信版、Find N6、Pad 4 Pro、Pad 5 Pro、Pad Air6。HyperOS 2、3、4 的小米平板 7，以及 HyperOS 3 的 MIX Fold 4。 |
 
 ## 安装与使用
 
 > 从旧包名 `dev.stagelab.nativehook` 迁移时，请先禁用旧模块并重启，卸载旧版后再安装、启用新版。新包名不能覆盖安装旧版。
 
-1. 前往 [GitHub Releases](https://github.com/luckylca/pad-stage-manager/releases)（或 LSPosed 模块仓库）下载最新版 APK 并安装。
+1. 从 [GitHub Releases](https://github.com/luckylca/pad-stage-manager/releases/latest) 或 [LSPosed 模块仓库](https://github.com/Xposed-Modules-Repo/io.github.luckylca.stagelab/releases/latest) 下载最新版 APK 并安装。
 2. 打开 **LSPosed / Vector**，勾选启用 **StageLab Native (`io.github.luckylca.stagelab`)**，确认作用域已勾选：
    - `system`（系统框架）
    - `com.android.systemui`（系统界面）
    - `com.android.launcher`（ColorOS 桌面）或 `com.miui.home`（小米桌面）
-3. 重启或软重启设备一次（注意避免误触丢 Root 的冷重启方案，KernelSU 环境推荐使用 `ksud soft-reboot`）。
+3. KernelSU 用户在启用、更新模块或调整作用域后，从 KernelSU 管理器执行一次**软重启**。
 4. 打开桌面的 **StageLab Native** 应用，授予通知权限后打开 **“启用台前调度”** 开关即可进入工作台模式；需要退出时点击常驻通知或返回首页关闭开关即可。
 
 ### 紧急禁用与恢复
